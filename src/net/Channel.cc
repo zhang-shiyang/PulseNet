@@ -58,15 +58,17 @@ void Channel::Remove() { _loop->RemoveEvent(this); }
 void Channel::Update() { _loop->UpdateEvent(this); }
 
 void Channel::HandleEvent() {
+    if ((_revents & EPOLLHUP) && !(_revents & EPOLLIN)) {
+        if (_close_callback) _close_callback();
+    }
+    if (_revents & EPOLLERR) {
+        if (_error_callback) _error_callback();
+    }
     if ((_revents & EPOLLIN) || (_revents & EPOLLRDHUP) || (_revents & EPOLLPRI)) {
         if (_read_callback) _read_callback();
     }
     if (_revents & EPOLLOUT) {
         if (_write_callback) _write_callback();
-    } else if (_revents & EPOLLERR) {
-        if (_error_callback) _error_callback();
-    } else if (_revents & EPOLLHUP) {
-        if (_close_callback) _close_callback();
     }
     if (_event_callback) _event_callback();
 }

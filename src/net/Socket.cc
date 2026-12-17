@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -27,7 +28,10 @@ int Socket::ReleaseFd() {
 }
 
 bool Socket::Create() {
-    _sockfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (_sockfd != -1) {
+        Close();
+    }
+    _sockfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
     if (_sockfd < 0) {
         PULSENET_ERR_LOG("CREATE SOCKET FAILED!!");
         return false;
@@ -37,9 +41,13 @@ bool Socket::Create() {
 
 bool Socket::Bind(const std::string &ip, uint16_t port) {
     struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = inet_addr(ip.c_str());
+    if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) <= 0) {
+        PULSENET_ERR_LOG("BIND INVALID IP: %s", ip.c_str());
+        return false;
+    }
     socklen_t len = sizeof(struct sockaddr_in);
     int ret = bind(_sockfd, (struct sockaddr *)&addr, len);
     if (ret < 0) {
@@ -60,9 +68,13 @@ bool Socket::Listen(int backlog) {
 
 bool Socket::Connect(const std::string &ip, uint16_t port) {
     struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = inet_addr(ip.c_str());
+    if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) <= 0) {
+        PULSENET_ERR_LOG("CONNECT INVALID IP: %s", ip.c_str());
+        return false;
+    }
     socklen_t len = sizeof(struct sockaddr_in);
     int ret = connect(_sockfd, (struct sockaddr *)&addr, len);
     if (ret < 0) {
@@ -106,9 +118,9 @@ ssize_t Socket::Recv(void *buf, size_t len, int flag) {
 ssize_t Socket::NonBlockRecv(void *buf, size_t len) { return Recv(buf, len, MSG_DONTWAIT); }
 
 ssize_t Socket::Send(const void *buf, size_t len, int flag) {
-    ssize_t ret = send(_sockfd, buf, len, flag);
+    ssize_t ret = send(_sockfd, buf, len, flag | MSG_NOSIGNAL);
     if (ret < 0) {
-        if (errno == EAGAIN || errno == EINTR) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
             return 0;
         }
         PULSENET_ERR_LOG("SOCKET SEND FAILED!!");
@@ -129,27 +141,38 @@ void Socket::Close() {
     }
 }
 
-bool Socket::CreateServer(uint16_t port, const std::string &ip, bool nonblock) {
+bool Socket::CreateServer(uint16_t port, const std::string &ip, bool nonblock, bool reuse_port) {
     if (Create() == false) return false;
-    // 必须在 Bind 之前设置 SO_REUSEADDR / SO_REUSEPORT 才能生效
-    ReuseAddress();
+    // 必须在 Bind 之前设置 SO_REUSEADDR（以及按需设置 SO_REUSEPORT）才能生效
+    ReuseAddress(reuse_port);
     if (nonblock) NonBlock();
-    if (Bind(ip, port) == false) return false;
-    if (Listen() == false) return false;
+    if (Bind(ip, port) == false) {
+        Close();
+        return false;
+    }
+    if (Listen() == false) {
+        Close();
+        return false;
+    }
     return true;
 }
 
 bool Socket::CreateClient(uint16_t port, const std::string &ip) {
     if (Create() == false) return false;
-    if (Connect(ip, port) == false) return false;
+    if (Connect(ip, port) == false) {
+        Close();
+        return false;
+    }
     return true;
 }
 
-void Socket::ReuseAddress() {
+void Socket::ReuseAddress(bool reuse_port) {
     int val = 1;
     setsockopt(_sockfd, SOL_SOCKET, SO_REUSEADDR, (void *)&val, sizeof(int));
-    val = 1;
-    setsockopt(_sockfd, SOL_SOCKET, SO_REUSEPORT, (void *)&val, sizeof(int));
+    if (reuse_port) {
+        val = 1;
+        setsockopt(_sockfd, SOL_SOCKET, SO_REUSEPORT, (void *)&val, sizeof(int));
+    }
 }
 
 void Socket::NonBlock() {

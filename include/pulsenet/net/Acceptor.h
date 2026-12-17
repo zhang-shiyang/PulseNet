@@ -24,10 +24,10 @@ private:
 
 private:
     void HandleRead();
-    static int CreateListenSocket(int port);
+    static int CreateListenSocket(int port, bool reuse_port);
 
 public:
-    Acceptor(EventLoop *loop, int port);
+    Acceptor(EventLoop *loop, int port, bool reuse_port = false);
     ~Acceptor();
 
     Acceptor(const Acceptor &) = delete;

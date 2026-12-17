@@ -58,7 +58,8 @@ TimerWheel::~TimerWheel() {
 
 void TimerWheel::RemoveTimer(uint64_t id) {
     auto it = _timers.find(id);
-    if (it != _timers.end()) {
+    // 仅当条目已过期时才删除，避免旧的已取消 TimerTask 析构时误删同 id 新注册的任务
+    if (it != _timers.end() && it->second.expired()) {
         _timers.erase(it);
     }
 }
@@ -138,6 +139,8 @@ void TimerWheel::TimerCancelInLoop(uint64_t id) {
     }
     PtrTask pt = it->second.lock();
     if (pt) pt->Cancel();
+    // 立即从 _timers 移除，确保取消后 HasTimer(id) 立刻返回 false，支持同 id 重新启用定时
+    _timers.erase(it);
 }
 
 void TimerWheel::TimerAdd(uint64_t id, uint32_t delay, const TaskFunc &cb) {
@@ -152,6 +155,10 @@ void TimerWheel::TimerCancel(uint64_t id) {
     _loop->RunInLoop(std::bind(&TimerWheel::TimerCancelInLoop, this, id));
 }
 
-bool TimerWheel::HasTimer(uint64_t id) const { return _timers.find(id) != _timers.end(); }
+bool TimerWheel::HasTimer(uint64_t id) const {
+    _loop->AssertInLoop();
+    auto it = _timers.find(id);
+    return it != _timers.end() && !it->second.expired();
+}
 
 }  // namespace pulsenet

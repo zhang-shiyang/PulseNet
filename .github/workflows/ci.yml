@@ -40,3 +40,6 @@ jobs:
 
       - name: Run Double-Buffered AsyncLogger Tests
         run: ./build/test_async_logger
+
+      - name: Run Concurrency Audit Regression Tests
+        run: ./build/test_concurrency_audit

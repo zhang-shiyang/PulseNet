@@ -47,20 +47,16 @@ inline LogOutputFunc &GlobalLogOutput() {
     return output;
 }
 
-inline std::atomic<AsyncLogger *> &ActiveAsyncLogger() {
-    static std::atomic<AsyncLogger *> ptr(nullptr);
-    return ptr;
-}
-
-inline std::unique_ptr<AsyncLogger> &GlobalAsyncLogger() {
-    static std::unique_ptr<AsyncLogger> logger;
+inline std::shared_ptr<AsyncLogger> &GlobalAsyncLogger() {
+    static std::shared_ptr<AsyncLogger> logger;
     return logger;
 }
 
 inline void WriteLogLine(const char *data, size_t len) {
     if (len == 0) return;
-    // 无锁快路径：若已开启异步日志，直接投递到双缓冲，免去额外锁与 std::function 拷贝
-    AsyncLogger *async_logger = ActiveAsyncLogger().load(std::memory_order_acquire);
+    // 通过 shared_ptr 原子读取确保与 DisableAsyncLogging / 切换日志文件并发时无 UAF
+    std::shared_ptr<AsyncLogger> async_logger =
+        std::atomic_load_explicit(&GlobalAsyncLogger(), std::memory_order_acquire);
     if (async_logger != nullptr) {
         async_logger->Append(data, len);
         return;
@@ -85,22 +81,26 @@ inline void SetLogOutput(const LogOutputFunc &func) {
 }
 
 inline void EnableAsyncLogging(const std::string &filepath, int flush_interval_sec = 3) {
-    std::unique_lock<std::mutex> lock(detail::LogOutputMutex());
-    detail::ActiveAsyncLogger().store(nullptr, std::memory_order_release);
-    if (detail::GlobalAsyncLogger()) {
-        detail::GlobalAsyncLogger()->Stop();
+    std::shared_ptr<AsyncLogger> old_logger;
+    std::shared_ptr<AsyncLogger> new_logger(new AsyncLogger(filepath, flush_interval_sec));
+    new_logger->Start();
+    {
+        std::unique_lock<std::mutex> lock(detail::LogOutputMutex());
+        old_logger = std::atomic_exchange_explicit(&detail::GlobalAsyncLogger(), new_logger,
+                                                   std::memory_order_acq_rel);
     }
-    detail::GlobalAsyncLogger().reset(new AsyncLogger(filepath, flush_interval_sec));
-    detail::GlobalAsyncLogger()->Start();
-    detail::ActiveAsyncLogger().store(detail::GlobalAsyncLogger().get(), std::memory_order_release);
+    if (old_logger) {
+        old_logger->Stop();
+    }
 }
 
 inline void DisableAsyncLogging() {
-    std::unique_ptr<AsyncLogger> old_logger;
+    std::shared_ptr<AsyncLogger> old_logger;
     {
         std::unique_lock<std::mutex> lock(detail::LogOutputMutex());
-        detail::ActiveAsyncLogger().store(nullptr, std::memory_order_release);
-        old_logger = std::move(detail::GlobalAsyncLogger());
+        old_logger = std::atomic_exchange_explicit(&detail::GlobalAsyncLogger(),
+                                                   std::shared_ptr<AsyncLogger>(),
+                                                   std::memory_order_acq_rel);
     }
     if (old_logger) {
         old_logger->Stop();

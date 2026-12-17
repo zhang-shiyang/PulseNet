@@ -11,9 +11,9 @@
 
 namespace pulsenet {
 
-int Acceptor::CreateListenSocket(int port) {
+int Acceptor::CreateListenSocket(int port, bool reuse_port) {
     Socket sock;
-    bool ret = sock.CreateServer(static_cast<uint16_t>(port), "0.0.0.0", true);
+    bool ret = sock.CreateServer(static_cast<uint16_t>(port), "0.0.0.0", true, reuse_port);
     if (!ret) {
         PULSENET_ERR_LOG("ACCEPTOR CREATE SERVER FAILED ON PORT %d", port);
         abort();
@@ -21,8 +21,8 @@ int Acceptor::CreateListenSocket(int port) {
     return sock.ReleaseFd();
 }
 
-Acceptor::Acceptor(EventLoop *loop, int port)
-    : _socket(CreateListenSocket(port)),
+Acceptor::Acceptor(EventLoop *loop, int port, bool reuse_port)
+    : _socket(CreateListenSocket(port, reuse_port)),
       _loop(loop),
       _channel(loop, _socket.Fd()),
       _idle_fd(open("/dev/null", O_RDONLY | O_CLOEXEC)),

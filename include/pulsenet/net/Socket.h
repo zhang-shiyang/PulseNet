@@ -18,6 +18,9 @@ public:
     explicit Socket(int fd);
     ~Socket();
 
+    Socket(const Socket &) = delete;
+    Socket &operator=(const Socket &) = delete;
+
     int Fd() const;
     int ReleaseFd();
     bool Create();
@@ -33,10 +36,11 @@ public:
 
     void Close();
 
-    bool CreateServer(uint16_t port, const std::string &ip = "0.0.0.0", bool nonblock = false);
+    bool CreateServer(uint16_t port, const std::string &ip = "0.0.0.0", bool nonblock = false,
+                      bool reuse_port = false);
     bool CreateClient(uint16_t port, const std::string &ip);
 
-    void ReuseAddress();
+    void ReuseAddress(bool reuse_port = false);
     void NonBlock();
     void SetTcpNoDelay(bool on);
 };

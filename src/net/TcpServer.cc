@@ -1,23 +1,10 @@
 #include "pulsenet/net/TcpServer.h"
 
 #include <condition_variable>
-#include <signal.h>
 
 #include "pulsenet/base/Log.h"
 
 namespace pulsenet {
-
-namespace {
-class IgnoreSigPipe {
-public:
-    IgnoreSigPipe() {
-        PULSENET_DBG_LOG("SIGPIPE INIT");
-        signal(SIGPIPE, SIG_IGN);
-    }
-};
-
-IgnoreSigPipe g_ignore_sigpipe;
-}  // namespace
 
 TcpServer::TcpServer(int port)
     : _next_id(0),
@@ -35,41 +22,82 @@ TcpServer::~TcpServer() {
     if (!_worker_acceptors.empty()) {
         std::mutex done_mtx;
         std::condition_variable done_cv;
-        size_t remaining = _worker_acceptors.size();
+        size_t remaining = 0;
         for (auto &wa : _worker_acceptors) {
             EventLoop *loop = wa.loop;
             Acceptor *raw = wa.acceptor.release();
-            loop->RunInLoop([raw, &done_mtx, &done_cv, &remaining]() {
-                if (raw) {
-                    raw->Stop();
-                    delete raw;
-                }
+            if (!raw) continue;
+            if (loop->IsInLoop()) {
+                raw->Stop();
+                delete raw;
+                continue;
+            }
+            {
+                std::unique_lock<std::mutex> lock(done_mtx);
+                ++remaining;
+            }
+            bool scheduled = loop->QueueInLoopIfLooping([raw, &done_mtx, &done_cv, &remaining]() {
+                raw->Stop();
+                delete raw;
                 {
                     std::unique_lock<std::mutex> lock(done_mtx);
                     --remaining;
                 }
                 done_cv.notify_one();
             });
+            if (!scheduled) {
+                raw->Stop();
+                delete raw;
+                std::unique_lock<std::mutex> lock(done_mtx);
+                --remaining;
+            }
         }
         std::unique_lock<std::mutex> lock(done_mtx);
         done_cv.wait(lock, [&]() { return remaining == 0; });
         _worker_acceptors.clear();
     }
 
-    // 2. 解除剩余连接对 TcpServer 的回调并释放
+    // 2. 同步等待各 IO 线程解除剩余连接对 TcpServer 的回调并触发释放，避免跨线程析构 UAF
     std::unordered_map<uint64_t, ConnectionPtr> remaining_conns;
     {
         std::unique_lock<std::mutex> lock(_conns_mutex);
         remaining_conns.swap(_conns);
     }
-    for (auto &kv : remaining_conns) {
-        if (kv.second) {
+    if (!remaining_conns.empty()) {
+        std::mutex done_mtx;
+        std::condition_variable done_cv;
+        size_t remaining = 0;
+        for (auto &kv : remaining_conns) {
+            if (!kv.second) continue;
             ConnectionPtr conn = kv.second;
-            conn->GetLoop()->RunInLoop([conn]() {
+            EventLoop *loop = conn->GetLoop();
+            if (loop->IsInLoop()) {
                 conn->SetSrvClosedCallback(nullptr);
                 conn->Release();
+                continue;
+            }
+            {
+                std::unique_lock<std::mutex> lock(done_mtx);
+                ++remaining;
+            }
+            bool scheduled = loop->QueueInLoopIfLooping([conn, &done_mtx, &done_cv, &remaining]() {
+                conn->SetSrvClosedCallback(nullptr);
+                conn->Release();
+                {
+                    std::unique_lock<std::mutex> lock(done_mtx);
+                    --remaining;
+                }
+                done_cv.notify_one();
             });
+            if (!scheduled) {
+                conn->SetSrvClosedCallback(nullptr);
+                conn->Release();
+                std::unique_lock<std::mutex> lock(done_mtx);
+                --remaining;
+            }
         }
+        std::unique_lock<std::mutex> lock(done_mtx);
+        done_cv.wait(lock, [&]() { return remaining == 0; });
     }
 }
 
@@ -214,7 +242,7 @@ void TcpServer::Start() {
         // Seastar 风格多核无中心模式：每个工作线程独立监听同一端口（SO_REUSEPORT）
         _worker_acceptors.reserve(worker_loops.size());
         for (EventLoop *loop : worker_loops) {
-            std::unique_ptr<Acceptor> acc(new Acceptor(loop, _port));
+            std::unique_ptr<Acceptor> acc(new Acceptor(loop, _port, true));
             acc->SetMetrics(&_metrics);
             acc->SetAcceptCallback(
                 std::bind(&TcpServer::NewConnectionOnLoop, this, loop, std::placeholders::_1));

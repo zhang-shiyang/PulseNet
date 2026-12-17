@@ -1,5 +1,7 @@
 #include "pulsenet/net/TcpClient.h"
 
+#include <condition_variable>
+
 #include "pulsenet/base/Log.h"
 #include "pulsenet/net/EventLoop.h"
 
@@ -18,7 +20,6 @@ TcpClient::TcpClient(EventLoop *loop, const std::string &ip, uint16_t port)
 TcpClient::~TcpClient() {
     _retry.store(false, std::memory_order_release);
     _connect.store(false, std::memory_order_release);
-    _connector->Stop();
 
     ConnectionPtr conn;
     {
@@ -26,13 +27,39 @@ TcpClient::~TcpClient() {
         conn = _connection;
         _connection.reset();
     }
-    if (conn) {
-        // 在所属 EventLoop 线程内解除回调并释放连接，避免跨线程 data race 与悬空回调
-        _loop->RunInLoop([conn]() {
+
+    std::shared_ptr<Connector> connector = _connector;
+    auto cleanup = [connector, conn]() {
+        connector->SetNewConnectionCallback(nullptr);
+        connector->Stop();
+        if (conn) {
             conn->SetSrvClosedCallback(nullptr);
             conn->SetClosedCallback(nullptr);
             conn->Release();
+        }
+    };
+
+    if (_loop->IsInLoop()) {
+        cleanup();
+    } else {
+        std::mutex done_mtx;
+        std::condition_variable done_cv;
+        bool done = false;
+        bool scheduled = _loop->QueueInLoopIfLooping([&cleanup, &done_mtx, &done_cv, &done]() {
+            cleanup();
+            {
+                std::unique_lock<std::mutex> lock(done_mtx);
+                done = true;
+            }
+            done_cv.notify_one();
         });
+        if (scheduled) {
+            std::unique_lock<std::mutex> lock(done_mtx);
+            done_cv.wait(lock, [&]() { return done; });
+        } else {
+            // EventLoop 已停止，不存在并发 IO 线程回调竞争，直接安全收尾
+            cleanup();
+        }
     }
 }
 

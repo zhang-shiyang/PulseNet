@@ -144,7 +144,18 @@ uint64_t TimerQueue::AddTimer(uint64_t delay_ms, const TimerCallback &cb, uint64
 }
 
 void TimerQueue::Cancel(uint64_t timer_id) {
-    _loop->RunInLoop(std::bind(&TimerQueue::CancelInLoop, this, timer_id));
+    if (_loop->IsInLoop()) {
+        // 若正在触发回调，需同步记录到 _canceling_timers 阻止周期任务重入；
+        // 否则若当前 _timers 中尚未查到（可能是其他线程刚 AddTimer 还在任务队列排队），
+        // 退化为 QueueInLoop 保证排在 AddTimerInLoop 之后执行
+        if (_calling_expired_timers || _timers.find(timer_id) != _timers.end()) {
+            CancelInLoop(timer_id);
+        } else {
+            _loop->QueueInLoop(std::bind(&TimerQueue::CancelInLoop, this, timer_id));
+        }
+        return;
+    }
+    _loop->QueueInLoop(std::bind(&TimerQueue::CancelInLoop, this, timer_id));
 }
 
 }  // namespace pulsenet

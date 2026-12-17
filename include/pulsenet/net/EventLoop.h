@@ -22,6 +22,7 @@ public:
 private:
     std::thread::id _thread_id;
     std::atomic<bool> _quit;
+    std::atomic<bool> _looping;
     // _poller 必须先于 _event_channel 和 _timer_wheel 声明，
     // 确保析构时所有 Channel 先从 Poller 注销，最后再关闭 epfd
     Poller _poller;
@@ -49,10 +50,13 @@ public:
     void Stop();
 
     bool IsInLoop() const;
+    bool IsLooping() const;
     void AssertInLoop() const;
 
     void RunInLoop(const Functor &cb);
     void QueueInLoop(const Functor &cb);
+    // 若循环仍在运行则入队并返回 true（保证在 Start() 返回前执行完毕）；否则返回 false
+    bool QueueInLoopIfLooping(const Functor &cb);
 
     void UpdateEvent(Channel *channel);
     void RemoveEvent(Channel *channel);

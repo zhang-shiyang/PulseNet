@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdlib>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -10,14 +11,23 @@
 
 namespace pulsenet {
 
+namespace {
+void IgnoreSigPipeOnce() {
+    static std::once_flag flag;
+    std::call_once(flag, []() { signal(SIGPIPE, SIG_IGN); });
+}
+}  // namespace
+
 EventLoop::EventLoop()
     : _thread_id(std::this_thread::get_id()),
       _quit(false),
+      _looping(false),
       _poller(),
       _event_fd(CreateEventFd()),
       _event_channel(new Channel(this, _event_fd)),
       _timer_wheel(this),
       _timer_queue(this) {
+    IgnoreSigPipeOnce();
     _event_channel->SetReadCallback(std::bind(&EventLoop::ReadEventFd, this));
     _event_channel->EnableRead();
 }
@@ -78,7 +88,11 @@ void EventLoop::WakeUpEventFd() {
 }
 
 void EventLoop::Start() {
-    _quit.store(false, std::memory_order_release);
+    {
+        std::unique_lock<std::mutex> lock(_mutex);
+        _quit.store(false, std::memory_order_release);
+        _looping.store(true, std::memory_order_release);
+    }
     while (!_quit.load(std::memory_order_acquire)) {
         std::vector<Channel *> actives;
         _poller.Poll(&actives);
@@ -86,6 +100,22 @@ void EventLoop::Start() {
             channel->HandleEvent();
         }
         RunAllTask();
+    }
+    // 退出前在锁保护下彻底排空残留任务再置 _looping = false，
+    // 保证所有在 QueueInLoopIfLooping 返回 true 后投递的清理回调都能在线程退出前执行完
+    while (true) {
+        std::vector<Functor> remaining;
+        {
+            std::unique_lock<std::mutex> lock(_mutex);
+            if (_tasks.empty()) {
+                _looping.store(false, std::memory_order_release);
+                break;
+            }
+            _tasks.swap(remaining);
+        }
+        for (auto &f : remaining) {
+            f();
+        }
     }
 }
 
@@ -97,6 +127,8 @@ void EventLoop::Stop() {
 }
 
 bool EventLoop::IsInLoop() const { return (_thread_id == std::this_thread::get_id()); }
+
+bool EventLoop::IsLooping() const { return _looping.load(std::memory_order_acquire); }
 
 void EventLoop::AssertInLoop() const { assert(_thread_id == std::this_thread::get_id()); }
 
@@ -114,6 +146,18 @@ void EventLoop::QueueInLoop(const Functor &cb) {
         _tasks.push_back(cb);
     }
     WakeUpEventFd();
+}
+
+bool EventLoop::QueueInLoopIfLooping(const Functor &cb) {
+    {
+        std::unique_lock<std::mutex> lock(_mutex);
+        if (!_looping.load(std::memory_order_acquire)) {
+            return false;
+        }
+        _tasks.push_back(cb);
+    }
+    WakeUpEventFd();
+    return true;
 }
 
 void EventLoop::UpdateEvent(Channel *channel) { _poller.UpdateEvent(channel); }

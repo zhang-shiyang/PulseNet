@@ -74,4 +74,7 @@ if(PULSENET_BUILD_TESTS)
 
     add_executable(test_async_logger test/test_async_logger.cpp)
     target_link_libraries(test_async_logger PRIVATE pulsenet)
+
+    add_executable(test_concurrency_audit test/test_concurrency_audit.cpp)
+    target_link_libraries(test_concurrency_audit PRIVATE pulsenet)
 endif()

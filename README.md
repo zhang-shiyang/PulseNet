@@ -1,10 +1,11 @@
 # PulseNet
 
-[![PulseNet CI](https://github.com/zhang-shiyang/backend-projects/actions/workflows/pulsenet-ci.yml/badge.svg)](https://github.com/zhang-shiyang/backend-projects/actions/workflows/pulsenet-ci.yml)
+[![PulseNet CI](https://github.com/zhang-shiyang/PulseNet/actions/workflows/ci.yml/badge.svg)](https://github.com/zhang-shiyang/PulseNet/actions/workflows/ci.yml)
 ![C++11](https://img.shields.io/badge/C++-11-00599C?style=flat-square&logo=cplusplus&logoColor=white)
 ![Platform](https://img.shields.io/badge/Linux-epoll%20%7C%20eventfd%20%7C%20timerfd-FCC624?style=flat-square&logo=linux&logoColor=black)
 ![Build](https://img.shields.io/badge/CMake-3.10+-064F8C?style=flat-square&logo=cmake&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/Dependencies-Zero-2EA44F?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
 **PulseNet** 是一个零外部第三方依赖、面向高性能内网服务与 RPC 底座的 **Linux C++11 高并发 Reactor 网络引擎**（`namespace pulsenet`）。
 

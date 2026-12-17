@@ -15,6 +15,7 @@
 namespace pulsenet {
 
 class EventLoop;
+class Metrics;
 class Connection;
 
 // DISCONNECTED -- 连接关闭状态；   CONNECTING -- 连接建立成功-待处理状态
@@ -46,6 +47,8 @@ private:
     Buffer _out_buffer;
     Any _context;
     size_t _high_water_mark;
+    Metrics *_metrics;
+    bool _counted_open;
 
     ConnectedCallback _connected_callback;
     MessageCallback _message_callback;
@@ -82,6 +85,7 @@ public:
     bool Connected() const;
 
     void SetTcpNoDelay(bool on);
+    void SetMetrics(Metrics *metrics);
     void SetContext(const Any &context);
     Any *GetContext();
 

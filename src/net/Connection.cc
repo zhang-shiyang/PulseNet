@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "pulsenet/base/Log.h"
+#include "pulsenet/base/Metrics.h"
 #include "pulsenet/net/EventLoop.h"
 
 namespace pulsenet {
@@ -19,7 +20,9 @@ Connection::Connection(EventLoop *loop, uint64_t conn_id, int sockfd)
       _status(CONNECTING),
       _socket(_sockfd),
       _channel(loop, _sockfd),
-      _high_water_mark(kDefaultHighWaterMark) {
+      _high_water_mark(kDefaultHighWaterMark),
+      _metrics(nullptr),
+      _counted_open(false) {
     _channel.SetCloseCallback(std::bind(&Connection::HandleClose, this));
     _channel.SetEventCallback(std::bind(&Connection::HandleEvent, this));
     _channel.SetReadCallback(std::bind(&Connection::HandleRead, this));
@@ -38,6 +41,8 @@ EventLoop *Connection::GetLoop() const { return _loop; }
 bool Connection::Connected() const { return (_status.load(std::memory_order_acquire) == CONNECTED); }
 
 void Connection::SetTcpNoDelay(bool on) { _socket.SetTcpNoDelay(on); }
+
+void Connection::SetMetrics(Metrics *metrics) { _metrics = metrics; }
 
 void Connection::SetContext(const Any &context) { _context = context; }
 
@@ -78,6 +83,10 @@ void Connection::HandleRead() {
         ShutdownInLoop();
         return;
     }
+    if (ret > 0 && _metrics) {
+        _metrics->AddBytesRead(static_cast<uint64_t>(ret));
+        _metrics->IncMessagesReceived();
+    }
     if (_in_buffer.ReadableSize() > 0 && _message_callback) {
         _message_callback(guard, &_in_buffer);
     }
@@ -94,6 +103,7 @@ void Connection::HandleWrite() {
         return;
     }
     if (ret > 0) {
+        if (_metrics) _metrics->AddBytesWritten(static_cast<uint64_t>(ret));
         _out_buffer.MoveReadOffset(static_cast<uint64_t>(ret));
     }
     if (_out_buffer.ReadableSize() == 0) {
@@ -135,6 +145,10 @@ void Connection::HandleEvent() {
 void Connection::EstablishedInLoop() {
     assert(_status.load(std::memory_order_acquire) == CONNECTING);
     _status.store(CONNECTED, std::memory_order_release);
+    if (_metrics && !_counted_open) {
+        _counted_open = true;
+        _metrics->OnConnectionOpened();
+    }
     _channel.EnableRead();
     if (_connected_callback) _connected_callback(shared_from_this());
 }
@@ -146,6 +160,10 @@ void Connection::ReleaseInLoop() {
     }
     ConnectionPtr guard = shared_from_this();
     _status.store(DISCONNECTED, std::memory_order_release);
+    if (_metrics && _counted_open) {
+        _counted_open = false;
+        _metrics->OnConnectionClosed();
+    }
     _channel.Remove();
     _socket.Close();
     if (_loop->HasTimer(_conn_id)) CancelInactiveReleaseInLoop();
@@ -167,6 +185,9 @@ void Connection::SendInLoop(const char *data, size_t len) {
             Release();
             return;
         }
+        if (nwrote > 0 && _metrics) {
+            _metrics->AddBytesWritten(static_cast<uint64_t>(nwrote));
+        }
         remaining -= static_cast<size_t>(nwrote);
         cursor += nwrote;
         if (remaining == 0) {
@@ -180,12 +201,14 @@ void Connection::SendInLoop(const char *data, size_t len) {
     }
 
     size_t old_len = static_cast<size_t>(_out_buffer.ReadableSize());
-    if (old_len < _high_water_mark && old_len + remaining >= _high_water_mark &&
-        _high_water_mark_callback) {
-        ConnectionPtr guard = shared_from_this();
-        size_t new_len = old_len + remaining;
-        auto cb = _high_water_mark_callback;
-        _loop->QueueInLoop([guard, cb, new_len]() { cb(guard, new_len); });
+    if (old_len < _high_water_mark && old_len + remaining >= _high_water_mark) {
+        if (_metrics) _metrics->IncHighWaterMarkTriggers();
+        if (_high_water_mark_callback) {
+            ConnectionPtr guard = shared_from_this();
+            size_t new_len = old_len + remaining;
+            auto cb = _high_water_mark_callback;
+            _loop->QueueInLoop([guard, cb, new_len]() { cb(guard, new_len); });
+        }
     }
 
     _out_buffer.WriteAndPush(cursor, remaining);
@@ -221,6 +244,7 @@ void Connection::EnableInactiveReleaseInLoop(int sec) {
     std::weak_ptr<Connection> weak_self = shared_from_this();
     _loop->TimerAdd(_conn_id, static_cast<uint32_t>(sec), [weak_self]() {
         if (auto self = weak_self.lock()) {
+            if (self->_metrics) self->_metrics->IncInactiveTimeouts();
             self->Release();
         }
     });

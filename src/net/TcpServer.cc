@@ -1,5 +1,6 @@
 #include "pulsenet/net/TcpServer.h"
 
+#include <condition_variable>
 #include <signal.h>
 
 #include "pulsenet/base/Log.h"
@@ -23,34 +24,76 @@ TcpServer::TcpServer(int port)
       _port(port),
       _timeout(0),
       _enable_inactive_release(false),
-      _acceptor(&_baseloop, port),
+      _multi_acceptor(false),
+      _draining(false),
+      _drain_timer_id(0),
       _pool(&_baseloop),
-      _high_water_mark(Connection::kDefaultHighWaterMark) {
-    _acceptor.SetAcceptCallback(std::bind(&TcpServer::NewConnection, this, std::placeholders::_1));
-    _acceptor.Listen();
-}
+      _high_water_mark(Connection::kDefaultHighWaterMark) {}
 
 TcpServer::~TcpServer() {
-    // 解除剩余连接对 TcpServer 的回调并清空表，防止析构期间悬空回调
-    for (auto &kv : _conns) {
+    // 1. 先在所属工作线程中安全停止并销毁全部 worker acceptors，避免跨线程访问 Poller
+    if (!_worker_acceptors.empty()) {
+        std::mutex done_mtx;
+        std::condition_variable done_cv;
+        size_t remaining = _worker_acceptors.size();
+        for (auto &wa : _worker_acceptors) {
+            EventLoop *loop = wa.loop;
+            Acceptor *raw = wa.acceptor.release();
+            loop->RunInLoop([raw, &done_mtx, &done_cv, &remaining]() {
+                if (raw) {
+                    raw->Stop();
+                    delete raw;
+                }
+                {
+                    std::unique_lock<std::mutex> lock(done_mtx);
+                    --remaining;
+                }
+                done_cv.notify_one();
+            });
+        }
+        std::unique_lock<std::mutex> lock(done_mtx);
+        done_cv.wait(lock, [&]() { return remaining == 0; });
+        _worker_acceptors.clear();
+    }
+
+    // 2. 解除剩余连接对 TcpServer 的回调并释放
+    std::unordered_map<uint64_t, ConnectionPtr> remaining_conns;
+    {
+        std::unique_lock<std::mutex> lock(_conns_mutex);
+        remaining_conns.swap(_conns);
+    }
+    for (auto &kv : remaining_conns) {
         if (kv.second) {
-            kv.second->SetSrvClosedCallback(nullptr);
-            kv.second->Release();
+            ConnectionPtr conn = kv.second;
+            conn->GetLoop()->RunInLoop([conn]() {
+                conn->SetSrvClosedCallback(nullptr);
+                conn->Release();
+            });
         }
     }
-    _conns.clear();
 }
 
 EventLoop *TcpServer::BaseLoop() { return &_baseloop; }
 
-void TcpServer::RunAfterInLoop(const Functor &task, int delay) {
-    _next_id++;
-    _baseloop.TimerAdd(_next_id, delay, task);
+const Metrics &TcpServer::GetMetrics() const { return _metrics; }
+
+MetricsSnapshot TcpServer::SnapshotMetrics() const { return _metrics.Snapshot(); }
+
+std::string TcpServer::ExportPrometheusMetrics(const std::string &prefix) const {
+    return _metrics.ToPrometheusText(prefix);
 }
 
-void TcpServer::NewConnection(int fd) {
-    _next_id++;
-    ConnectionPtr conn(new Connection(_pool.NextLoop(), _next_id, fd));
+void TcpServer::RunAfterInLoop(const Functor &task, int delay) {
+    uint64_t id = _next_id.fetch_add(1, std::memory_order_relaxed) + 1;
+    _baseloop.TimerAdd(id, delay, task);
+}
+
+void TcpServer::NewConnection(int fd) { NewConnectionOnLoop(_pool.NextLoop(), fd); }
+
+void TcpServer::NewConnectionOnLoop(EventLoop *io_loop, int fd) {
+    uint64_t id = _next_id.fetch_add(1, std::memory_order_relaxed) + 1;
+    ConnectionPtr conn(new Connection(io_loop, id, fd));
+    conn->SetMetrics(&_metrics);
     conn->SetMessageCallback(_message_callback);
     conn->SetClosedCallback(_closed_callback);
     conn->SetConnectedCallback(_connected_callback);
@@ -62,23 +105,77 @@ void TcpServer::NewConnection(int fd) {
     conn->SetSrvClosedCallback(
         std::bind(&TcpServer::RemoveConnection, this, std::placeholders::_1));
     if (_enable_inactive_release) conn->EnableInactiveRelease(_timeout);
-    _conns.insert(std::make_pair(_next_id, conn));
+    {
+        std::unique_lock<std::mutex> lock(_conns_mutex);
+        _conns.insert(std::make_pair(id, conn));
+    }
     conn->Established();
 }
 
-void TcpServer::RemoveConnectionInLoop(const ConnectionPtr &conn) {
+void TcpServer::RemoveConnection(const ConnectionPtr &conn) {
     uint64_t id = conn->Id();
-    auto it = _conns.find(id);
-    if (it != _conns.end()) {
-        _conns.erase(it);
+    bool is_empty = false;
+    {
+        std::unique_lock<std::mutex> lock(_conns_mutex);
+        auto it = _conns.find(id);
+        if (it != _conns.end()) {
+            _conns.erase(it);
+        }
+        is_empty = _conns.empty();
+    }
+    if (is_empty) {
+        _baseloop.RunInLoop([this]() {
+            if (_draining) {
+                std::unique_lock<std::mutex> lock(_conns_mutex);
+                if (_conns.empty()) {
+                    if (_drain_timer_id != 0) {
+                        _baseloop.CancelTimer(_drain_timer_id);
+                        _drain_timer_id = 0;
+                    }
+                    _baseloop.Stop();
+                }
+            }
+        });
     }
 }
 
-void TcpServer::RemoveConnection(const ConnectionPtr &conn) {
-    _baseloop.RunInLoop(std::bind(&TcpServer::RemoveConnectionInLoop, this, conn));
+void TcpServer::StopAllAcceptors() {
+    if (_main_acceptor) {
+        _main_acceptor->Stop();
+    }
+    for (auto &wa : _worker_acceptors) {
+        Acceptor *acc = wa.acceptor.get();
+        if (acc) {
+            wa.loop->RunInLoop([acc]() { acc->Stop(); });
+        }
+    }
+}
+
+void TcpServer::GracefulShutdownInLoop(uint64_t drain_timeout_ms) {
+    if (_draining) return;
+    _draining = true;
+    StopAllAcceptors();
+
+    bool is_empty = false;
+    {
+        std::unique_lock<std::mutex> lock(_conns_mutex);
+        is_empty = _conns.empty();
+    }
+    if (is_empty) {
+        _baseloop.Stop();
+        return;
+    }
+    _drain_timer_id = _baseloop.RunAfterMs(drain_timeout_ms, [this]() {
+        _drain_timer_id = 0;
+        _baseloop.Stop();
+    });
 }
 
 void TcpServer::SetThreadCount(int count) { _pool.SetThreadCount(count); }
+
+void TcpServer::EnableMultiAcceptor(bool enable) { _multi_acceptor = enable; }
+
+void TcpServer::EnableCpuAffinity(bool enable) { _pool.EnableCpuAffinity(enable); }
 
 void TcpServer::SetConnectedCallback(const ConnectedCallback &cb) { _connected_callback = cb; }
 
@@ -112,9 +209,34 @@ uint64_t TcpServer::RunAfterMs(uint64_t delay_ms, const Functor &task) {
 
 void TcpServer::Start() {
     _pool.Create();
+    const auto &worker_loops = _pool.AllLoops();
+    if (_multi_acceptor && !worker_loops.empty()) {
+        // Seastar 风格多核无中心模式：每个工作线程独立监听同一端口（SO_REUSEPORT）
+        _worker_acceptors.reserve(worker_loops.size());
+        for (EventLoop *loop : worker_loops) {
+            std::unique_ptr<Acceptor> acc(new Acceptor(loop, _port));
+            acc->SetMetrics(&_metrics);
+            acc->SetAcceptCallback(
+                std::bind(&TcpServer::NewConnectionOnLoop, this, loop, std::placeholders::_1));
+            Acceptor *raw = acc.get();
+            _worker_acceptors.push_back(WorkerAcceptor{loop, std::move(acc)});
+            loop->RunInLoop([raw]() { raw->Listen(); });
+        }
+    } else {
+        // 经典主从 Reactor 模式：主线程单 Acceptor 接收并分发
+        _main_acceptor.reset(new Acceptor(&_baseloop, _port));
+        _main_acceptor->SetMetrics(&_metrics);
+        _main_acceptor->SetAcceptCallback(
+            std::bind(&TcpServer::NewConnection, this, std::placeholders::_1));
+        _main_acceptor->Listen();
+    }
     _baseloop.Start();
 }
 
 void TcpServer::Stop() { _baseloop.Stop(); }
+
+void TcpServer::GracefulShutdown(uint64_t drain_timeout_ms) {
+    _baseloop.RunInLoop(std::bind(&TcpServer::GracefulShutdownInLoop, this, drain_timeout_ms));
+}
 
 }  // namespace pulsenet

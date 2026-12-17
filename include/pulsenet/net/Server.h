@@ -2,8 +2,10 @@
 
 // 聚合头文件：一次性引入 PulseNet 核心网络库
 #include "pulsenet/base/Any.h"
+#include "pulsenet/base/AsyncLogger.h"
 #include "pulsenet/base/Buffer.h"
 #include "pulsenet/base/Log.h"
+#include "pulsenet/base/Metrics.h"
 #include "pulsenet/net/Acceptor.h"
 #include "pulsenet/net/Channel.h"
 #include "pulsenet/net/Connection.h"

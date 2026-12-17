@@ -170,6 +170,59 @@
 
 ---
 
+## 阶段 6（特色 1）：内置无锁可观测性 `Metrics` 与优雅排干停机 `GracefulShutdown`
+
+- **为什么改**：
+  1. 借鉴 brpc 的可观测性理念：普通个人网络库跑起来是“黑盒”，线上无法实时查看活跃连接数、累计吞吐字节、高水位背压次数、`EMFILE` 丢弃数与空闲超时数；
+  2. 借鉴 Nginx 的优雅排干停机：传统 `Stop()` 会直接退出事件循环，正在处理中的在途请求可能直接断流丢包。
+
+### 具体改动清单
+1. **无锁防伪共享 `Metrics`（`include/pulsenet/base/Metrics.h`、`src/base/Metrics.cc`）**
+   - 每个高频原子计数器独立 `alignas(64)` 对齐到 64B 缓存行，避免多核并发递增时的 False Sharing；
+   - 统计活跃连接、累计连接、读写字节数、收包次数、高水位背压触发数、`EMFILE` 丢弃数与空闲超时回收数；
+   - 内置 `ToPrometheusText()` 直接导出标准 Prometheus 文本格式，并在 `examples/http/main.cc` 挂载 `GET /metrics` 端点。
+2. **优雅排干停机 `TcpServer::GracefulShutdown(drain_timeout_ms)`（`TcpServer.h/.cc`、`Acceptor.h/.cc`）**
+   - 调用后立即 `Acceptor::Stop()` 拒绝新连接；若仍有在途连接，挂上 `drain_timeout_ms` 兜底定时器，等待所有活跃连接处理完毕并自然断开后立即退出（超时则强制停机防卡死）。
+3. **自动化测试（`test/test_metrics_and_drain.cpp`）**
+   - 模拟 150ms 在途异步业务，实测 `GracefulShutdown(2000)` 期间新连接立刻被拒、在途请求 100% 完整回包，服务端在 `122 ms` 精准排干退出，Prometheus 指标精确匹配且 `fd_before=4 fd_after=4`。
+
+---
+
+## 阶段 7（特色 2）：`SO_REUSEPORT` 多核无中心分片模式与 CPU 亲和性绑核
+
+- **为什么改**：借鉴 Seastar / Nginx 的 Shared-Nothing 思想，解决经典主从 Reactor 在超高短连接并发下主线程单 `Acceptor` 成为建连瓶颈及跨核迁移破坏 Cache 局部性的问题。
+
+### 具体改动清单
+1. **CPU 亲和性绑核（`LoopThread.h/.cc`、`LoopThreadPool.h/.cc`）**
+   - `LoopThread` 支持传入 `cpu_id`，启动时通过 `pthread_setaffinity_np` 将工作线程绑定至指定逻辑核；`LoopThreadPool` 新增 `EnableCpuAffinity()` 与 `AllLoops()`。
+2. **双接入模式切换（`TcpServer.h/.cc`）**
+   - 默认保持经典主从 Reactor（主线程单 `Acceptor` 分发）；
+   - 开启 `EnableMultiAcceptor(true)` 后，每个工作线程各自挂载独立的 `SO_REUSEPORT` `Acceptor`，由 Linux 内核直接哈希分发新连接，连接诞生即归属本核，无跨核迁移；
+   - 析构时同步在各工作线程中安全停用并销毁 `_worker_acceptors`，配合 `_conns_mutex` 保证并发安全与 `GracefulShutdown` 正常工作。
+3. **自动化测试与短连接 CPS 对比（`test/test_multi_acceptor.cpp`）**
+   - 验证 `Multi-Acceptor + CPU Affinity` + `GracefulShutdown` 全链路 `fd_before=4 fd_after=4` 零泄漏；
+   - 实测 4 线程 16 并发短连接建连+收发均稳定在 ~1.5 万 CPS（完整数据见 [benchmark.md](benchmark.md)）。
+
+---
+
+## 阶段 8（特色 3）：双缓冲异步日志 `AsyncLogger`
+
+- **为什么改**：借鉴 Muduo 双缓冲异步日志设计，解决高并发开启日志时同步 `fprintf`/`fflush` 阻塞 IO 线程导致 QPS 暴跌的问题。
+
+### 具体改动清单
+1. **双缓冲异步日志器（`include/pulsenet/base/AsyncLogger.h`、`src/base/AsyncLogger.cc`）**
+   - 前端维护 4MB 固定缓冲区 `_current_buf` 与备用缓冲 `_next_buf`，多线程写日志仅做极短加锁 + 内存 `memcpy`，写满 O(1) 交换指针并唤醒后台线程；
+   - 后台独立线程在锁内 O(1) 交换缓冲队列、锁外批量 `fwrite` + `fflush` 落盘，并复用已写完的 4MB 缓冲区减少内存分配；内置过载保护（积压超 100MB 自动丢弃防 OOM）；
+   - 析构与 `Stop()` 时自动将内存中剩余日志全部刷盘并 `join()`，确保零丢失。
+2. **无缝接入 `Log.h`（`include/pulsenet/base/Log.h`）**
+   - 提供 `EnableAsyncLogging(filepath, flush_interval_sec)` / `DisableAsyncLogging()` 一键开关，通过原子指针无锁快路径投递，免去额外锁与 `std::function` 开销；
+   - 宏内部变量统一加 `__pulsenet_` 前缀，杜绝遮蔽调用方局部变量。
+3. **自动化测试与吞吐对比（`test/test_async_logger.cpp`）**
+   - 4 线程并发通过 `PULSENET_INF_LOG` 写 100,000 条日志，校验磁盘文件严格为 `100,000` 行（零丢失）；
+   - 4 线程 200,000 条落盘对比：同步 `114.1 MB/s` vs 双缓冲异步前端 **`978.8 MB/s`（1,058 万条/s，提速 8.6x）**。
+
+---
+
 ## 后续改造路线图（待办）
 
 每完成一项后，将按上面的格式把改造细节、验证结果与 Commit 哈希追加记录到本文档中：

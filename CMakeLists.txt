@@ -11,7 +11,9 @@ find_package(Threads REQUIRED)
 
 # PulseNet 核心 Reactor 网络库
 add_library(pulsenet STATIC
+    src/base/AsyncLogger.cc
     src/base/Buffer.cc
+    src/base/Metrics.cc
     src/net/Socket.cc
     src/net/Channel.cc
     src/net/Poller.cc
@@ -63,4 +65,13 @@ if(PULSENET_BUILD_TESTS)
 
     add_executable(test_muduo_features test/test_muduo_features.cpp)
     target_link_libraries(test_muduo_features PRIVATE pulsenet)
+
+    add_executable(test_metrics_and_drain test/test_metrics_and_drain.cpp)
+    target_link_libraries(test_metrics_and_drain PRIVATE pulsenet)
+
+    add_executable(test_multi_acceptor test/test_multi_acceptor.cpp)
+    target_link_libraries(test_multi_acceptor PRIVATE pulsenet)
+
+    add_executable(test_async_logger test/test_async_logger.cpp)
+    target_link_libraries(test_async_logger PRIVATE pulsenet)
 endif()

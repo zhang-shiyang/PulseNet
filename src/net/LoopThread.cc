@@ -1,11 +1,18 @@
 #include "pulsenet/net/LoopThread.h"
 
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+
 #include "pulsenet/net/EventLoop.h"
 
 namespace pulsenet {
 
-LoopThread::LoopThread()
-    : _loop(nullptr), _exiting(false), _thread(std::thread(&LoopThread::ThreadEntry, this)) {}
+LoopThread::LoopThread(int cpu_id)
+    : _loop(nullptr),
+      _exiting(false),
+      _cpu_id(cpu_id),
+      _thread(std::thread(&LoopThread::ThreadEntry, this)) {}
 
 LoopThread::~LoopThread() {
     EventLoop *loop = nullptr;
@@ -24,6 +31,16 @@ LoopThread::~LoopThread() {
 }
 
 void LoopThread::ThreadEntry() {
+    if (_cpu_id >= 0) {
+        long num_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (num_cpus > 0) {
+            cpu_set_t cpuset;
+            CPU_ZERO(&cpuset);
+            CPU_SET(_cpu_id % static_cast<int>(num_cpus), &cpuset);
+            pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
+        }
+    }
+
     EventLoop loop;
     bool should_start = true;
     {

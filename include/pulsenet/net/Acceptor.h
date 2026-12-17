@@ -8,6 +8,7 @@
 namespace pulsenet {
 
 class EventLoop;
+class Metrics;
 
 class Acceptor {
 public:
@@ -18,6 +19,7 @@ private:
     EventLoop *_loop;
     Channel _channel;
     int _idle_fd;  // 预留占位 fd，用于 EMFILE（fd 耗尽）时优雅接收并关闭，避免 epoll LT 忙等
+    Metrics *_metrics;
     AcceptCallback _accept_callback;
 
 private:
@@ -32,7 +34,9 @@ public:
     Acceptor &operator=(const Acceptor &) = delete;
 
     void SetAcceptCallback(const AcceptCallback &cb);
+    void SetMetrics(Metrics *metrics);
     void Listen();
+    void Stop();
 };
 
 }  // namespace pulsenet

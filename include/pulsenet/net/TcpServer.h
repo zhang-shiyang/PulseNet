@@ -1,9 +1,15 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
+#include "pulsenet/base/Metrics.h"
 #include "pulsenet/net/Acceptor.h"
 #include "pulsenet/net/Connection.h"
 #include "pulsenet/net/EventLoop.h"
@@ -22,14 +28,27 @@ public:
     using Functor = std::function<void()>;
 
 private:
-    uint64_t _next_id;
+    struct WorkerAcceptor {
+        EventLoop *loop;
+        std::unique_ptr<Acceptor> acceptor;
+    };
+
+    std::atomic<uint64_t> _next_id;
     int _port;
     int _timeout;
     bool _enable_inactive_release;
-    // _baseloop 先于 _acceptor / _pool / _conns 声明，保证析构时先回收连接与工作线程，最后释放主循环
+    bool _multi_acceptor;
+    bool _draining;
+    uint64_t _drain_timer_id;
+    Metrics _metrics;
+
+    // 严格约束成员声明顺序，确保逆序析构安全：
+    // 先释放 _conns 与 _worker_acceptors -> 再停止 _pool 工作线程 -> 再释放 _main_acceptor -> 最后释放 _baseloop
     EventLoop _baseloop;
-    Acceptor _acceptor;
+    std::unique_ptr<Acceptor> _main_acceptor;
     LoopThreadPool _pool;
+    std::vector<WorkerAcceptor> _worker_acceptors;
+    std::mutex _conns_mutex;
     std::unordered_map<uint64_t, ConnectionPtr> _conns;
 
     ConnectedCallback _connected_callback;
@@ -43,8 +62,10 @@ private:
 private:
     void RunAfterInLoop(const Functor &task, int delay);
     void NewConnection(int fd);
-    void RemoveConnectionInLoop(const ConnectionPtr &conn);
+    void NewConnectionOnLoop(EventLoop *io_loop, int fd);
     void RemoveConnection(const ConnectionPtr &conn);
+    void StopAllAcceptors();
+    void GracefulShutdownInLoop(uint64_t drain_timeout_ms);
 
 public:
     explicit TcpServer(int port);
@@ -54,8 +75,17 @@ public:
     TcpServer &operator=(const TcpServer &) = delete;
 
     EventLoop *BaseLoop();
+    const Metrics &GetMetrics() const;
+    MetricsSnapshot SnapshotMetrics() const;
+    std::string ExportPrometheusMetrics(const std::string &prefix = "pulsenet") const;
 
     void SetThreadCount(int count);
+    // 开启 Seastar 风格多核无中心分片：每个工作线程各自挂载 SO_REUSEPORT Acceptor，
+    // 由内核直接哈希分发新连接，消除主线程单点建连瓶颈（须在 Start() 前调用）
+    void EnableMultiAcceptor(bool enable = true);
+    // 开启工作线程 CPU 亲和性绑核（须在 Start() 前调用）
+    void EnableCpuAffinity(bool enable = true);
+
     void SetConnectedCallback(const ConnectedCallback &cb);
     void SetMessageCallback(const MessageCallback &cb);
     void SetClosedCallback(const ClosedCallback &cb);
@@ -69,6 +99,8 @@ public:
     uint64_t RunAfterMs(uint64_t delay_ms, const Functor &task);
     void Start();
     void Stop();
+    // 优雅排干停机：立即停止接受新连接，等待已有连接的在途请求处理完毕（或到达最大超时）后退出
+    void GracefulShutdown(uint64_t drain_timeout_ms = 5000);
 };
 
 }  // namespace pulsenet

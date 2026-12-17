@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "pulsenet/base/Log.h"
+#include "pulsenet/base/Metrics.h"
 
 namespace pulsenet {
 
@@ -24,7 +25,8 @@ Acceptor::Acceptor(EventLoop *loop, int port)
     : _socket(CreateListenSocket(port)),
       _loop(loop),
       _channel(loop, _socket.Fd()),
-      _idle_fd(open("/dev/null", O_RDONLY | O_CLOEXEC)) {
+      _idle_fd(open("/dev/null", O_RDONLY | O_CLOEXEC)),
+      _metrics(nullptr) {
     _channel.SetReadCallback(std::bind(&Acceptor::HandleRead, this));
 }
 
@@ -49,6 +51,7 @@ void Acceptor::HandleRead() {
                     close(temp_fd);
                 }
                 _idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+                if (_metrics) _metrics->IncEmfileDrops();
                 PULSENET_ERR_LOG("ACCEPTOR EMFILE: DROPPED CONNECTION GRACEFULLY");
             }
             break;
@@ -59,6 +62,13 @@ void Acceptor::HandleRead() {
 
 void Acceptor::SetAcceptCallback(const AcceptCallback &cb) { _accept_callback = cb; }
 
+void Acceptor::SetMetrics(Metrics *metrics) { _metrics = metrics; }
+
 void Acceptor::Listen() { _channel.EnableRead(); }
+
+void Acceptor::Stop() {
+    _channel.Remove();
+    _socket.Close();
+}
 
 }  // namespace pulsenet

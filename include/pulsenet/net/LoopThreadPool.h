@@ -13,6 +13,7 @@ class LoopThreadPool {
 private:
     int _thread_count;
     int _next_idx;
+    bool _cpu_affinity;
     EventLoop *_baseloop;
     std::vector<std::unique_ptr<LoopThread>> _threads;
     std::vector<EventLoop *> _loops;
@@ -25,8 +26,10 @@ public:
     LoopThreadPool &operator=(const LoopThreadPool &) = delete;
 
     void SetThreadCount(int count);
+    void EnableCpuAffinity(bool enable = true);
     void Create();
     EventLoop *NextLoop();
+    const std::vector<EventLoop *> &AllLoops() const;
 };
 
 }  // namespace pulsenet

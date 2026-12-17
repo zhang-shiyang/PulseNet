@@ -14,13 +14,14 @@ private:
     std::condition_variable _cond;
     EventLoop *_loop;
     bool _exiting;
+    int _cpu_id;
     std::thread _thread;
 
 private:
     void ThreadEntry();
 
 public:
-    LoopThread();
+    explicit LoopThread(int cpu_id = -1);
     ~LoopThread();
 
     LoopThread(const LoopThread &) = delete;

@@ -845,4 +845,7 @@ class HttpServer {
         void Listen() {
             _server.Start();
         }
+        std::string ExportMetrics() const {
+            return _server.ExportPrometheusMetrics();
+        }
 };

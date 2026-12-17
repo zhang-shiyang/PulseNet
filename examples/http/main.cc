@@ -41,6 +41,9 @@ int main()
     server.Post("/login", Login);
     server.Put("/1234.txt", PutFile);
     server.Delete("/1234.txt", DelFile);
+    server.Get("/metrics", [&server](const HttpRequest & /*req*/, HttpResponse *rsp) {
+        rsp->SetContent(server.ExportMetrics(), "text/plain; version=0.0.4");
+    });
     server.Listen();
     return 0;
 }

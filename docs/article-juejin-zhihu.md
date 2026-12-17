@@ -1,4 +1,4 @@
-# 把一个 1700 行的 C++ Reactor 单文件重构了半个月，记录踩过的 5 个坑和实测数据
+# 把一个 1700 行的 C++ Reactor 单文件重构了半个月，记录踩过的几个深坑和实测数据
 
 之前写过一个 C++ 的 Reactor 网络模块，用来配合自己的 RPC 项目做底层通信。最开始为了图省事，所有类（`Buffer`、`Socket`、`Channel`、`Poller`、`TimerWheel`、`EventLoop`、`Connection`、`TcpServer`）全塞在一个 1700 行的 `server.hpp` 里。
 
@@ -18,7 +18,7 @@
 
 老代码在 `CreateServer()` 里是先 `Bind()` 再 `ReuseAddress()`。平时正常停进程看不出来，一旦服务端带着活跃连接异常退出、端口进 `TIME_WAIT`，立刻重启就会直接报 `Address already in use`。
 
-`setsockopt(SO_REUSEADDR)` 和 `SO_REUSEPORT` 必须在 `bind()` 之前调用，否则内核在绑定端口那一刻根本看不到这两个选项。顺手把 `accept()` 也换成了 `accept4(..., SOCK_NONBLOCK | SOCK_CLOEXEC)`，省掉一次 `fcntl` 系统调用，也避免子进程继承 fd。
+`setsockopt(SO_REUSEADDR)` 必须在 `bind()` 之前调用，否则内核在绑定端口那一刻根本看不到这个选项。这里还顺带踩了另一个坑：我一开始把 `SO_REUSEPORT` 也默认打开了，后来复盘才意识到，在单 Acceptor 模式下默认开 `SO_REUSEPORT` 很危险——不小心在同一端口起两个进程时，内核不会报 `EADDRINUSE`，而是默默把流量五五开分给新老两个进程。最后改成只有在显式开启多核分片 `EnableMultiAcceptor()` 时才开 `SO_REUSEPORT`。顺手把 `accept()` 也换成了 `accept4(..., SOCK_NONBLOCK | SOCK_CLOEXEC)`，省掉一次 `fcntl` 系统调用，也避免子进程继承 fd。
 
 ### 1.2 `recv() == 0` 没和 `errno` 分开判断
 
@@ -118,7 +118,7 @@ TimerQueue _timer_queue;
 | 64B Ping-Pong RTT | 64 并发连接 | 87,683 ~ 92,705 QPS | P99 1.71 ~ 1.92 ms |
 | 4KB 大包收发 | 16 并发连接 | 27,090 QPS | 211.6 MB/s 双向吞吐 |
 | 64B Pipeline × 16 | 16 并发连接 | 777,847 ~ 786,818 QPS | P99 0.62 ~ 0.66 ms |
-| 4MB 双缓冲异步日志 | 4 线程 × 20 万条 | 947 万 ~ 1,035 万条/s | 876 ~ 957 MB/s（较同步 `fwrite+fflush` 提速 **8.0x ~ 8.3x**） |
+| 4MB 双缓冲异步日志 | 4 线程 × 20 万条 | 932 万 ~ 1,035 万条/s | 862 ~ 957 MB/s（较同步 `fwrite+fflush` 提速 **8.0x ~ 8.8x**） |
 
 ![PulseNet 异步日志与 Echo 压测实测输出](./images/pulsenet-bench.png)
 
@@ -129,7 +129,20 @@ TimerQueue _timer_queue;
 
 ---
 
-## 5. 目前的局限和没做的东西
+## 5. 上线前又翻出来的 4 个隐蔽并发坑
+
+全部功能写完、常规单测全绿之后，我把 35 个文件从头到尾又过了一遍并发和生命周期，结果真翻出几个单测没覆盖到的坑：
+
+1. **静态库下纯 `TcpClient` 进程丢了 `SIGPIPE` 防护**：之前忽略 `SIGPIPE` 的全局对象写在 `TcpServer.cc` 里。静态链接时，如果一个独立客户端程序只用了 `TcpClient` 没用到 `TcpServer`，链接器压根不会把 `TcpServer.cc.o` 链进去，对端一发 RST 客户端就直接被内核杀掉。最后给 `Socket::Send` 默认加上 `MSG_NOSIGNAL`，并把 `signal(SIGPIPE, SIG_IGN)` 移到了 `EventLoop` 构造里的 `std::call_once`。
+2. **跨线程析构 `TcpClient` / `TcpServer` 时的悬空 `this`**：业务线程析构 `TcpClient` 时如果只异步往 IO 线程丢一个解绑任务就立刻释放内存，期间 IO 线程刚好触发对端断连就会回调到已销毁的 `this`；而 `EventLoop::Start()` 退出循环前如果没有把 `_tasks` 排空，残留的清理任务也可能漏跑。后面给 `EventLoop` 补了受锁保护的 `_looping` 状态、退出前任务排空和 `QueueInLoopIfLooping()`，跨线程析构时同步等 IO 线程解绑完再释放，既没 UAF 也不会因为 Loop 提前停掉而死锁。
+3. **`TimerWheel` 取消后同 ID 重建定时失效**：原来 `TimerCancel` 只把任务标成 `_canceled = true`，没立刻从 `_timers` 哈希表里删掉。如果连接取消空闲检测后很快又重新开启，`HasTimer(id)` 会误判旧任务还活着，结果一直给一个已经取消的废任务续命。改成取消时立刻移出 `_timers`，并在旧任务到期析构时检查 `weak_ptr::expired()`，避免误删同 ID 新任务。
+4. **异步日志无锁快路径和动态关闭的竞态**：原来写日志直接原子读取裸指针 `AsyncLogger*`，如果此时另一条线程调用 `DisableAsyncLogging()` 释放了对象就会 UAF。改成 `std::shared_ptr<AsyncLogger>` 配合 `std::atomic_load_explicit` / `std::atomic_exchange_explicit` 后，多线程边写边动态切日志文件也没问题，吞吐依然在 930 万条/s 以上。
+
+这 4 个场景都补进了第 8 套专门的回归测试 `test_concurrency_audit` 里，并接入了 GitHub Actions CI。
+
+---
+
+## 6. 目前的局限和没做的东西
 
 说实话，PulseNet 现在的定位是一个**干净、可验证、适合拿来读源码或给内网 RPC 当底座的 C++11 网络库**，离真正全能的工业框架还有几处明显的边界：
 
@@ -139,9 +152,9 @@ TimerQueue _timer_queue;
 
 ---
 
-## 6. 仓库地址
+## 7. 仓库地址
 
-代码、7 套自动化测试、压测工具和更细的 Bug 复盘文档都在 GitHub 上，配好了 GitHub Actions CI，Linux / WSL 下拉下来 `cmake` 就能直接编：
+代码、8 套自动化测试、压测工具和更细的 Bug 复盘文档都在 GitHub 上，配好了 GitHub Actions CI，Linux / WSL 下拉下来 `cmake` 就能直接编：
 
 - 仓库地址：[https://github.com/zhang-shiyang/PulseNet](https://github.com/zhang-shiyang/PulseNet)
 

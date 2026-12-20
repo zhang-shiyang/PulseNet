@@ -1,16 +1,24 @@
+#pragma once
+
 #include <algorithm>
-#include <iostream>
+#include <cassert>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
 #include <fstream>
+#include <iostream>
+#include <regex>
 #include <sstream>
 #include <string>
-#include <vector>
-#include <regex>
 #include <sys/stat.h>
+#include <unordered_map>
+#include <vector>
 #include "pulsenet/net/Server.h"
 
 #define DEFAULT_TIMEOUT 10
+#define MAX_HTTP_BODY_SIZE (64 * 1024 * 1024)  // 单次请求最大正文 64MB，防 OOM
 
-std::unordered_map<int, std::string> _statu_msg = {
+static const std::unordered_map<int, std::string> _statu_msg = {
     {100,  "Continue"},
     {101,  "Switching Protocol"},
     {102,  "Processing"},
@@ -75,7 +83,7 @@ std::unordered_map<int, std::string> _statu_msg = {
     {511,  "Network Authentication Required"}
 };
 
-std::unordered_map<std::string, std::string> _mime_msg = {
+static const std::unordered_map<std::string, std::string> _mime_msg = {
     {".aac",        "audio/aac"},
     {".abw",        "application/x-abiword"},
     {".arc",        "application/x-freearc"},
@@ -213,50 +221,55 @@ class Util {
         //  不编码的特殊字符： RFC3986文档规定 . - _ ~ 字母，数字属于绝对不编码字符
         //RFC3986文档规定，编码格式 %HH 
         //W3C标准中规定，查询字符串中的空格，需要编码为+， 解码则是+转空格
-        static std::string UrlEncode(const std::string url, bool convert_space_to_plus) {
+        static std::string ToLower(const std::string &s) {
+            std::string res = s;
+            std::transform(res.begin(), res.end(), res.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return res;
+        }
+        static std::string UrlEncode(const std::string &url, bool convert_space_to_plus) {
             std::string res;
-            for (auto &c : url) {
-                if (c == '.' || c == '-' || c == '_' || c == '~' || isalnum(c)) {
+            for (char c : url) {
+                unsigned char uc = static_cast<unsigned char>(c);
+                if (uc == '.' || uc == '-' || uc == '_' || uc == '~' || std::isalnum(uc)) {
                     res += c;
                     continue;
                 }
-                if (c == ' ' && convert_space_to_plus == true) {
+                if (uc == ' ' && convert_space_to_plus == true) {
                     res += '+';
                     continue;
                 }
-                //剩下的字符都是需要编码成为 %HH 格式
                 char tmp[4] = {0};
-                //snprintf 与 printf比较类似，都是格式化字符串，只不过一个是打印，一个是放到一块空间中
-                snprintf(tmp, 4, "%%%02X", c);
+                snprintf(tmp, sizeof(tmp), "%%%02X", uc);
                 res += tmp;
             }
             return res;
         }
-        static char HEXTOI(char c) {
+        static int HEXTOI(char c) {
             if (c >= '0' && c <= '9') {
                 return c - '0';
-            }else if (c >= 'a' && c <= 'z') {
+            } else if (c >= 'a' && c <= 'f') {
                 return c - 'a' + 10;
-            }else if (c >= 'A' && c <= 'Z') {
+            } else if (c >= 'A' && c <= 'F') {
                 return c - 'A' + 10;
             }
-            return -1; 
+            return -1;
         }
-        static std::string UrlDecode(const std::string url, bool convert_plus_to_space) {
-            //遇到了%，则将紧随其后的2个字符，转换为数字，第一个数字左移4位，然后加上第二个数字  + -> 2b  %2b->2 << 4 + 11
+        static std::string UrlDecode(const std::string &url, bool convert_plus_to_space) {
             std::string res;
-            for (int i = 0; i < url.size(); i++) {
+            for (size_t i = 0; i < url.size(); i++) {
                 if (url[i] == '+' && convert_plus_to_space == true) {
                     res += ' ';
                     continue;
                 }
                 if (url[i] == '%' && (i + 2) < url.size()) {
-                    char v1 = HEXTOI(url[i + 1]);
-                    char v2 = HEXTOI(url[i + 2]);
-                    char v = v1 * 16 + v2;
-                    res += v;
-                    i += 2;
-                    continue;
+                    int v1 = HEXTOI(url[i + 1]);
+                    int v2 = HEXTOI(url[i + 2]);
+                    if (v1 >= 0 && v2 >= 0) {
+                        res += static_cast<char>((v1 << 4) | v2);
+                        i += 2;
+                        continue;
+                    }
                 }
                 res += url[i];
             }
@@ -310,13 +323,23 @@ class Util {
         // 想表达的意思就是，客户端只能请求相对根目录中的资源，其他地方的资源都不予理会
         // /../login, 这个路径中的..会让路径的查找跑到相对根目录之外，这是不合理的，不安全的
         static bool ValidPath(const std::string &path) {
-            //思想：按照/进行路径分割，根据有多少子目录，计算目录深度，有多少层，深度不能小于0
+            if (path.empty() || path[0] != '/') {
+                return false;
+            }
+            // 拦截空字节注入与反斜杠路径穿越
+            if (path.find('\0') != std::string::npos || path.find('\\') != std::string::npos) {
+                return false;
+            }
             std::vector<std::string> subdir;
             Split(path, "/", &subdir);
             int level = 0;
             for (auto &dir : subdir) {
+                if (dir == ".") {
+                    // "." 不改变目录深度，绝不能计入 level++，否则 "/./../" 会绕过深度校验
+                    continue;
+                }
                 if (dir == "..") {
-                    level--; //任意一层走出相对根目录，就认为有问题
+                    level--;
                     if (level < 0) return false;
                     continue;
                 }
@@ -347,21 +370,17 @@ class HttpRequest {
             _headers.clear();
             _params.clear();
         }
-        //插入头部字段
+        //插入头部字段（按小写键归一化，支持大小写无关查询）
         void SetHeader(const std::string &key, const std::string &val) {
-            _headers.insert(std::make_pair(key, val));
+            _headers[Util::ToLower(key)] = val;
         }
         //判断是否存在指定头部字段
         bool HasHeader(const std::string &key) const {
-            auto it = _headers.find(key);
-            if (it == _headers.end()) {
-                return false;
-            }
-            return true;
+            return _headers.find(Util::ToLower(key)) != _headers.end();
         }
         //获取指定头部字段的值
         std::string GetHeader(const std::string &key) const {
-            auto it = _headers.find(key);
+            auto it = _headers.find(Util::ToLower(key));
             if (it == _headers.end()) {
                 return "";
             }
@@ -387,23 +406,42 @@ class HttpRequest {
             }
             return it->second;
         }
-        //获取正文长度
-        size_t ContentLength() const {
-            // Content-Length: 1234\r\n
-            bool ret = HasHeader("Content-Length");
-            if (ret == false) {
-                return 0;
+        //安全解析正文长度：拒绝非数字、负数与溢出，避免 std::stol 抛异常杀进程或负值回绕 OOM
+        bool ParseContentLength(size_t *out) const {
+            if (!HasHeader("Content-Length")) {
+                if (out) *out = 0;
+                return true;
             }
             std::string clen = GetHeader("Content-Length");
-            return std::stol(clen);
-        }
-        //判断是否是短链接
-        bool Close() const {
-            // 没有Connection字段，或者有Connection但是值是close，则都是短链接，否则就是长连接
-            if (HasHeader("Connection") == true && GetHeader("Connection") == "keep-alive") {
+            if (clen.empty()) {
                 return false;
             }
+            for (char c : clen) {
+                if (!std::isdigit(static_cast<unsigned char>(c))) {
+                    return false;
+                }
+            }
+            errno = 0;
+            char *endptr = nullptr;
+            unsigned long long val = std::strtoull(clen.c_str(), &endptr, 10);
+            if (errno == ERANGE || endptr == nullptr || *endptr != '\0') {
+                return false;
+            }
+            if (out) *out = static_cast<size_t>(val);
             return true;
+        }
+        size_t ContentLength() const {
+            size_t len = 0;
+            return ParseContentLength(&len) ? len : 0;
+        }
+        //判断是否是短链接（遵循 RFC 7230：HTTP/1.1 默认长连接，HTTP/1.0 默认短连接）
+        bool Close() const {
+            if (HasHeader("Connection")) {
+                std::string conn = Util::ToLower(GetHeader("Connection"));
+                if (conn == "close") return true;
+                if (conn == "keep-alive") return false;
+            }
+            return _version == "HTTP/1.0";
         }
 };
 
@@ -415,8 +453,8 @@ class HttpResponse {
         std::string _redirect_url;
         std::unordered_map<std::string, std::string> _headers;
     public:
-        HttpResponse():_redirect_flag(false), _statu(200) {}
-        HttpResponse(int statu):_redirect_flag(false), _statu(statu) {} 
+        HttpResponse() : _statu(200), _redirect_flag(false) {}
+        explicit HttpResponse(int statu) : _statu(statu), _redirect_flag(false) {} 
         void Reset() {
             _statu = 200;
             _redirect_flag = false;
@@ -480,24 +518,22 @@ class HttpContext {
     private:
         bool ParseHttpLine(const std::string &line) {
             std::smatch matches;
-            std::regex e("(GET|HEAD|POST|PUT|DELETE) ([^?]*)(?:\\?(.*))? (HTTP/1\\.[01])(?:\n|\r\n)?", std::regex::icase);
+            std::regex e("(GET|HEAD|POST|PUT|DELETE) ([^? ]+)(?:\\?([^ ]*))? (HTTP/1\\.[01])(?:\n|\r\n)?", std::regex::icase);
             bool ret = std::regex_match(line, matches, e);
             if (ret == false) {
                 _recv_statu = RECV_HTTP_ERROR;
                 _resp_statu = 400;//BAD REQUEST
                 return false;
             }
-            //0 : GET /bitejiuyeke/login?user=xiaoming&pass=123123 HTTP/1.1
-            //1 : GET
-            //2 : /bitejiuyeke/login
-            //3 : user=xiaoming&pass=123123
-            //4 : HTTP/1.1
-            //请求方法的获取
             _request._method = matches[1];
-            std::transform(_request._method.begin(), _request._method.end(), _request._method.begin(), ::toupper);
-            //资源路径的获取，需要进行URL解码操作，但是不需要+转空格
+            std::transform(_request._method.begin(), _request._method.end(), _request._method.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
             _request._path = Util::UrlDecode(matches[2], false);
-            //协议版本的获取
+            if (!Util::ValidPath(_request._path)) {
+                _recv_statu = RECV_HTTP_ERROR;
+                _resp_statu = 400;
+                return false;
+            }
             _request._version = matches[4];
             //查询字符串的获取与处理
             std::vector<std::string> query_string_arry;
@@ -580,40 +616,47 @@ class HttpContext {
             return true;
         }
         bool ParseHttpHead(std::string &line) {
-            //key: val\r\nkey: val\r\n....
-            if (line.back() == '\n') line.pop_back();//末尾是换行则去掉换行字符
-            if (line.back() == '\r') line.pop_back();//末尾是回车则去掉回车字符
-            size_t pos = line.find(": ");
-            if (pos == std::string::npos) {
+            if (!line.empty() && line.back() == '\n') line.pop_back();
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            size_t pos = line.find(':');
+            if (pos == std::string::npos || pos == 0) {
                 _recv_statu = RECV_HTTP_ERROR;
-                _resp_statu = 400;//
+                _resp_statu = 400;
                 return false;
             }
-            std::string key = line.substr(0, pos);  
-            std::string val = line.substr(pos + 2);
+            std::string key = line.substr(0, pos);
+            size_t val_start = pos + 1;
+            while (val_start < line.size() && (line[val_start] == ' ' || line[val_start] == '\t')) {
+                ++val_start;
+            }
+            std::string val = line.substr(val_start);
             _request.SetHeader(key, val);
             return true;
         }
         bool RecvHttpBody(pulsenet::Buffer *buf) {
             if (_recv_statu != RECV_HTTP_BODY) return false;
-            //1. 获取正文长度
-            size_t content_length = _request.ContentLength();
+            size_t content_length = 0;
+            if (!_request.ParseContentLength(&content_length)) {
+                _recv_statu = RECV_HTTP_ERROR;
+                _resp_statu = 400;
+                return false;
+            }
+            if (content_length > MAX_HTTP_BODY_SIZE) {
+                _recv_statu = RECV_HTTP_ERROR;
+                _resp_statu = 413;  // Payload Too Large
+                return false;
+            }
             if (content_length == 0) {
-                //没有正文，则请求接收解析完毕
                 _recv_statu = RECV_HTTP_OVER;
                 return true;
             }
-            //2. 当前已经接收了多少正文,其实就是往  _request._body 中放了多少数据了
-            size_t real_len = content_length - _request._body.size();//实际还需要接收的正文长度
-            //3. 接收正文放到body中，但是也要考虑当前缓冲区中的数据，是否是全部的正文
-            //  3.1 缓冲区中数据，包含了当前请求的所有正文，则取出所需的数据
+            size_t real_len = content_length - _request._body.size();
             if (buf->ReadableSize() >= real_len) {
                 _request._body.append(buf->ReadPosition(), real_len);
                 buf->MoveReadOffset(real_len);
                 _recv_statu = RECV_HTTP_OVER;
                 return true;
             }
-            //  3.2 缓冲区中数据，无法满足当前正文的需要，数据不足，取出数据，然后等待新数据到来
             _request._body.append(buf->ReadPosition(), buf->ReadableSize());
             buf->MoveReadOffset(buf->ReadableSize());
             return true;
@@ -630,13 +673,15 @@ class HttpContext {
         HttpRequest &Request() { return _request; }
         //接收并解析HTTP请求
         void RecvHttpRequest(pulsenet::Buffer *buf) {
-            //不同的状态，做不同的事情，但是这里不要break， 因为处理完请求行后，应该立即处理头部，而不是退出等新数据
-            switch(_recv_statu) {
-                case RECV_HTTP_LINE: RecvHttpLine(buf);
-                case RECV_HTTP_HEAD: RecvHttpHead(buf);
-                case RECV_HTTP_BODY: RecvHttpBody(buf);
+            if (_recv_statu == RECV_HTTP_LINE) {
+                RecvHttpLine(buf);
             }
-            return;
+            if (_recv_statu == RECV_HTTP_HEAD) {
+                RecvHttpHead(buf);
+            }
+            if (_recv_statu == RECV_HTTP_BODY) {
+                RecvHttpBody(buf);
+            }
         }
 };
 
@@ -652,7 +697,7 @@ class HttpServer {
         std::string _basedir; //静态资源根目录
         pulsenet::TcpServer _server;
     private:
-        void ErrorHandler(const HttpRequest &req, HttpResponse *rsp) {
+        void ErrorHandler(const HttpRequest & /*req*/, HttpResponse *rsp) {
             //1. 组织一个错误展示页面
             std::string body;
             body += "<html>";
@@ -678,7 +723,7 @@ class HttpServer {
             }else {
                 rsp.SetHeader("Connection", "keep-alive");
             }
-            if (rsp._body.empty() == false && rsp.HasHeader("Content-Length") == false) {
+            if (rsp.HasHeader("Content-Length") == false) {
                 rsp.SetHeader("Content-Length", std::to_string(rsp._body.size()));
             }
             if (rsp._body.empty() == false && rsp.HasHeader("Content-Type") == false) {
@@ -694,29 +739,25 @@ class HttpServer {
                 rsp_str << head.first << ": " << head.second << "\r\n";
             }
             rsp_str << "\r\n";
-            rsp_str << rsp._body;
+            if (req._method != "HEAD") {
+                rsp_str << rsp._body;
+            }
             //3. 发送数据
-            conn->Send(rsp_str.str().c_str(), rsp_str.str().size());
+            std::string out = rsp_str.str();
+            conn->Send(out.c_str(), out.size());
         }
         bool IsFileHandler(const HttpRequest &req) {
-            // 1. 必须设置了静态资源根目录
             if (_basedir.empty()) {
                 return false;
             }
-            // 2. 请求方法，必须是GET / HEAD请求方法
             if (req._method != "GET" && req._method != "HEAD") {
                 return false;
             }
-            // 3. 请求的资源路径必须是一个合法路径
             if (Util::ValidPath(req._path) == false) {
                 return false;
             }
-            // 4. 请求的资源必须存在,且是一个普通文件
-            //    有一种请求比较特殊 -- 目录：/, /image/， 这种情况给后边默认追加一个 index.html
-            // index.html    /image/a.png
-            // 不要忘了前缀的相对根目录,也就是将请求路径转换为实际存在的路径  /image/a.png  ->   ./wwwroot/image/a.png
-            std::string req_path = _basedir + req._path;//为了避免直接修改请求的资源路径，因此定义一个临时对象
-            if (req._path.back() == '/')  {
+            std::string req_path = _basedir + req._path;
+            if (!req._path.empty() && req._path.back() == '/') {
                 req_path += "index.html";
             }
             if (Util::IsRegular(req_path) == false) {
@@ -727,7 +768,7 @@ class HttpServer {
         //静态资源的请求处理 --- 将静态资源文件的数据读取出来，放到rsp的_body中, 并设置mime
         void FileHandler(const HttpRequest &req, HttpResponse *rsp) {
             std::string req_path = _basedir + req._path;
-            if (req._path.back() == '/')  {
+            if (!req._path.empty() && req._path.back() == '/') {
                 req_path += "index.html";
             }
             bool ret = Util::ReadFile(req_path, &rsp->_body);
@@ -786,6 +827,10 @@ class HttpServer {
             while(buffer->ReadableSize() > 0){
                 //1. 获取上下文
                 HttpContext *context = conn->GetContext()->get<HttpContext>();
+                if (context == nullptr) {
+                    conn->Shutdown();
+                    return;
+                }
                 //2. 通过上下文对缓冲区数据进行解析，得到HttpRequest对象
                 //  1. 如果缓冲区的数据解析出错，就直接回复出错响应
                 //  2. 如果解析正常，且请求已经获取完毕，才开始去进行处理

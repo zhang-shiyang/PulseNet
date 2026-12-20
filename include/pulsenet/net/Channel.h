@@ -25,6 +25,8 @@ private:
 
 public:
     Channel(EventLoop *loop, int fd);
+    Channel(const Channel &) = delete;
+    Channel &operator=(const Channel &) = delete;
 
     int Fd() const;
     uint32_t Events() const;

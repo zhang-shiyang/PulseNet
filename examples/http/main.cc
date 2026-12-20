@@ -25,8 +25,18 @@ void Login(const HttpRequest &req, HttpResponse *rsp)
 }
 void PutFile(const HttpRequest &req, HttpResponse *rsp) 
 {
+    if (!Util::ValidPath(req._path)) {
+        rsp->_statu = 400;
+        rsp->SetContent("Invalid path\n", "text/plain");
+        return;
+    }
     std::string pathname = WWWROOT + req._path;
-    Util::WriteFile(pathname, req._body);
+    if (!Util::WriteFile(pathname, req._body)) {
+        rsp->_statu = 500;
+        rsp->SetContent("Write failed\n", "text/plain");
+        return;
+    }
+    rsp->SetContent("OK\n", "text/plain");
 }
 void DelFile(const HttpRequest &req, HttpResponse *rsp) 
 {

@@ -46,9 +46,10 @@ public:
 
     template <class T>
     T *get() {
-        assert(_content != nullptr);
-        assert(typeid(T) == _content->type());
-        return &((placeholder<T> *)_content)->_val;
+        if (_content == nullptr || typeid(T) != _content->type()) {
+            return nullptr;
+        }
+        return &static_cast<placeholder<T> *>(_content)->_val;
     }
 
     template <class T>

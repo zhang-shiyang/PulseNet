@@ -32,6 +32,9 @@ uint64_t Buffer::ReadableSize() const { return _writer_idx - _reader_idx; }
 void Buffer::MoveReadOffset(uint64_t len) {
     if (len == 0) return;
     assert(len <= ReadableSize());
+    if (len > ReadableSize()) {
+        len = ReadableSize();
+    }
     _reader_idx += len;
     // 读空时立即重置偏移量，减少后续写入时的数据搬移
     if (_reader_idx == _writer_idx) {
@@ -42,6 +45,9 @@ void Buffer::MoveReadOffset(uint64_t len) {
 
 void Buffer::MoveWriteOffset(uint64_t len) {
     assert(len <= TailIdleSize());
+    if (len > TailIdleSize()) {
+        len = TailIdleSize();
+    }
     _writer_idx += len;
 }
 
@@ -79,15 +85,28 @@ void Buffer::WriteStringAndPush(const std::string &data) {
     MoveWriteOffset(data.size());
 }
 
-void Buffer::WriteBuffer(Buffer &data) { Write(data.ReadPosition(), data.ReadableSize()); }
+void Buffer::WriteBuffer(Buffer &data) {
+    if (&data == this) {
+        // 避免自追加时 EnsureWriteSpace 扩容导致 data.ReadPosition() 悬空（UAF）
+        std::string copy(ReadPosition(), static_cast<size_t>(ReadableSize()));
+        Write(copy.data(), copy.size());
+        return;
+    }
+    Write(data.ReadPosition(), data.ReadableSize());
+}
 
 void Buffer::WriteBufferAndPush(Buffer &data) {
+    uint64_t len = data.ReadableSize();
     WriteBuffer(data);
-    MoveWriteOffset(data.ReadableSize());
+    MoveWriteOffset(len);
 }
 
 void Buffer::Read(void *buf, uint64_t len) const {
+    if (len == 0) return;
     assert(len <= ReadableSize());
+    if (len > ReadableSize()) {
+        len = ReadableSize();
+    }
     std::copy(ReadPosition(), ReadPosition() + len, static_cast<char *>(buf));
 }
 
@@ -97,15 +116,22 @@ void Buffer::ReadAndPop(void *buf, uint64_t len) {
 }
 
 std::string Buffer::ReadAsString(uint64_t len) const {
+    if (len == 0) return "";
     assert(len <= ReadableSize());
+    if (len > ReadableSize()) {
+        len = ReadableSize();
+    }
     std::string str;
-    str.resize(len);
+    str.resize(static_cast<size_t>(len));
     Read(&str[0], len);
     return str;
 }
 
 std::string Buffer::ReadAsStringAndPop(uint64_t len) {
     assert(len <= ReadableSize());
+    if (len > ReadableSize()) {
+        len = ReadableSize();
+    }
     std::string str = ReadAsString(len);
     MoveReadOffset(len);
     return str;
@@ -113,6 +139,9 @@ std::string Buffer::ReadAsStringAndPop(uint64_t len) {
 
 int32_t Buffer::PeekInt32() const {
     assert(ReadableSize() >= sizeof(int32_t));
+    if (ReadableSize() < sizeof(int32_t)) {
+        return 0;
+    }
     int32_t be32 = 0;
     std::memcpy(&be32, ReadPosition(), sizeof(be32));
     return static_cast<int32_t>(ntohl(static_cast<uint32_t>(be32)));

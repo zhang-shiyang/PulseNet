@@ -171,11 +171,37 @@ void TcpServer::StopAllAcceptors() {
     if (_main_acceptor) {
         _main_acceptor->Stop();
     }
-    for (auto &wa : _worker_acceptors) {
-        Acceptor *acc = wa.acceptor.get();
-        if (acc) {
-            wa.loop->RunInLoop([acc]() { acc->Stop(); });
+    if (!_worker_acceptors.empty()) {
+        std::mutex done_mtx;
+        std::condition_variable done_cv;
+        size_t remaining = 0;
+        for (auto &wa : _worker_acceptors) {
+            Acceptor *acc = wa.acceptor.get();
+            if (!acc) continue;
+            if (wa.loop->IsInLoop()) {
+                acc->Stop();
+                continue;
+            }
+            {
+                std::unique_lock<std::mutex> lock(done_mtx);
+                ++remaining;
+            }
+            bool scheduled = wa.loop->QueueInLoopIfLooping([acc, &done_mtx, &done_cv, &remaining]() {
+                acc->Stop();
+                {
+                    std::unique_lock<std::mutex> lock(done_mtx);
+                    --remaining;
+                }
+                done_cv.notify_one();
+            });
+            if (!scheduled) {
+                acc->Stop();
+                std::unique_lock<std::mutex> lock(done_mtx);
+                --remaining;
+            }
         }
+        std::unique_lock<std::mutex> lock(done_mtx);
+        done_cv.wait(lock, [&]() { return remaining == 0; });
     }
 }
 
@@ -195,6 +221,18 @@ void TcpServer::GracefulShutdownInLoop(uint64_t drain_timeout_ms) {
     }
     _drain_timer_id = _baseloop.RunAfterMs(drain_timeout_ms, [this]() {
         _drain_timer_id = 0;
+        // 排干超时兜底：主动触发仍滞留的连接释放，随后退出主循环
+        std::vector<ConnectionPtr> lingering;
+        {
+            std::unique_lock<std::mutex> lock(_conns_mutex);
+            lingering.reserve(_conns.size());
+            for (auto &kv : _conns) {
+                if (kv.second) lingering.push_back(kv.second);
+            }
+        }
+        for (auto &conn : lingering) {
+            conn->Release();
+        }
         _baseloop.Stop();
     });
 }

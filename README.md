@@ -9,7 +9,7 @@
 
 **PulseNet** 是一个零外部第三方依赖、面向高性能内网服务与 RPC 底座的 **Linux C++11 高并发 Reactor 网络引擎**（`namespace pulsenet`）。
 
-在经典 **One Loop Per Thread** 模型之上，PulseNet 融合了 **Muduo** 的稳定性设计、**Seastar / Nginx** 的 `SO_REUSEPORT` 多核无中心分片与优雅排干停机，以及 **brpc** 的内置无锁可观测性（Prometheus 指标导出），所有核心能力均通过 **7 套自动化测试（含 `/proc/self/fd` 零泄漏断言）** 与多维度压测验证。
+在经典 **One Loop Per Thread** 模型之上，PulseNet 融合了 **Muduo** 的稳定性设计、**Seastar / Nginx** 的 `SO_REUSEPORT` 多核无中心分片与优雅排干停机，以及 **brpc** 的内置无锁可观测性（Prometheus 指标导出），所有核心能力均通过 **8 套自动化测试（含 `/proc/self/fd` 零泄漏断言与并发/安全审计回归）** 与多维度压测验证。
 
 > **深度文档导航**：[架构与流程图](docs/architecture.md) · [核心 Bug 复盘](docs/bugfix-log.md) · [8 阶段演进留痕](docs/changelog.md) · [性能压测报告](docs/benchmark.md)
 
@@ -78,13 +78,13 @@ flowchart TD
 
 ## 快速开始
 
-### 1. 编译与运行全部 7 套自动化测试
+### 1. 编译与运行全部 8 套自动化测试
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 
-# 运行 7 套自动化测试（涵盖优雅退出、fd 零泄漏、毫秒定时、自动重连、readv、背压、Metrics、多核分片、异步日志）
+# 运行 8 套自动化测试（涵盖优雅退出、fd 零泄漏、毫秒定时、自动重连、readv、背压、Metrics、多核分片、异步日志、并发与安全回归）
 ./build/test_graceful_shutdown
 ./build/test_timer_and_client
 ./build/test_stage4_perf
@@ -92,6 +92,7 @@ cmake --build build -j
 ./build/test_metrics_and_drain
 ./build/test_multi_acceptor
 ./build/test_async_logger
+./build/test_concurrency_audit
 ```
 
 ### 2. 服务端最小示例（支持多核分片 + 异步日志 + 优雅排干）
@@ -121,6 +122,8 @@ int main() {
 ### 3. 事件驱动客户端示例（支持非阻塞异步建连 + 指数退避自动重连）
 
 ```cpp
+#include <chrono>
+#include <thread>
 #include "pulsenet/net/Server.h"
 
 int main() {
@@ -135,6 +138,7 @@ int main() {
         std::string resp = buf->ReadAsStringAndPop(buf->ReadableSize());
     });
     client.Connect();
+    std::this_thread::sleep_for(std::chrono::seconds(1));  // 等待异步建连与收发完成
 }
 ```
 
@@ -171,5 +175,5 @@ pulsenet/
 │                               # Acceptor / TcpServer / Connector / TcpClient / Server.h
 ├── src/                        # 与 include/ 对应的 .cc 实现（产出 libpulsenet.a）
 ├── examples/                   # echo/、http/ 示例服务（含 /metrics 路由与 wwwroot/）
-└── test/                       # 7 套自动化测试、bench_pulsenet 压测工具与 client1–6
+└── test/                       # 8 套自动化测试、bench_pulsenet 压测工具与 client1–6
 ```

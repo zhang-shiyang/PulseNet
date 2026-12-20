@@ -16,7 +16,6 @@ private:
     void OnMessage(const pulsenet::ConnectionPtr &conn, pulsenet::Buffer *buf) {
         conn->Send(buf->ReadPosition(), buf->ReadableSize());
         buf->MoveReadOffset(buf->ReadableSize());
-        conn->Shutdown();
     }
 
 public:

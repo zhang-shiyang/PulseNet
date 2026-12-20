@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "pulsenet/net/Server.h"
+#include "../examples/http/http.hpp"
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -165,12 +166,119 @@ static void TestAsyncLoggerConcurrentDisable() {
     std::cout << "[TestAsyncLoggerConcurrentDisable] PASSED" << std::endl;
 }
 
+// 5. 验证 Release 下 Any::get 判空/类型不匹配安全、Buffer 自追加无 UAF 且不发生下溢
+static void TestAnyAndBufferSafety() {
+    pulsenet::Any empty_any;
+    CHECK(empty_any.get<int>() == nullptr);
+    pulsenet::Any int_any(123);
+    CHECK(int_any.get<std::string>() == nullptr);
+    CHECK(int_any.get<int>() != nullptr && *int_any.get<int>() == 123);
+
+    pulsenet::Buffer buf;
+    std::string chunk(1500, 'A');
+    buf.WriteStringAndPush(chunk);
+    // 自追加会触发扩容，验证不会发生悬空指针 UAF
+    buf.WriteBufferAndPush(buf);
+    CHECK(buf.ReadableSize() == 3000);
+    std::string out = buf.ReadAsStringAndPop(3000);
+    CHECK(out.size() == 3000 && out[0] == 'A' && out[2999] == 'A');
+    CHECK(buf.ReadableSize() == 0);
+    std::cout << "[TestAnyAndBufferSafety] PASSED" << std::endl;
+}
+
+// 6. 验证单线程 TcpServer 带活跃连接停服析构时 ReleaseInLoop 能正常执行（active_connections 归零且触发回调）
+static void TestSingleThreadServerActiveTeardown() {
+    int fd_before = CountOpenFds();
+    std::atomic<int> closed_hits(0);
+    {
+        pulsenet::TcpServer server(19204);
+        server.SetThreadCount(0);
+        server.SetClosedCallback([&closed_hits](const pulsenet::ConnectionPtr & /*conn*/) {
+            closed_hits.fetch_add(1);
+        });
+        std::thread srv_thread([&server]() { server.Start(); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+        pulsenet::Socket cli;
+        CHECK(cli.CreateClient(19204, "127.0.0.1"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        CHECK(server.SnapshotMetrics().active_connections == 1);
+
+        server.Stop();
+        srv_thread.join();
+        cli.Close();
+    }
+    CHECK(closed_hits.load() == 1);
+    int fd_after = CountOpenFds();
+    std::cout << "[TestSingleThreadServerActiveTeardown] closed_hits=" << closed_hits.load()
+              << " fd_before=" << fd_before << " fd_after=" << fd_after << std::endl;
+    CHECK(fd_before == fd_after);
+}
+
+// 7. 验证 HTTP 示例安全加固：目录穿越 /./../ 拦截、非法/负 Content-Length 不崩溃、空路径拦截、UTF-8 编码正确
+static void TestHttpSecurityHardening() {
+    CHECK(!Util::ValidPath("/./../etc/passwd"));
+    CHECK(!Util::ValidPath("/././../../etc/passwd"));
+    CHECK(!Util::ValidPath("/../secret"));
+    CHECK(!Util::ValidPath(""));
+    CHECK(Util::ValidPath("/index.html"));
+    CHECK(Util::ValidPath("/a/./b/../c.txt"));
+
+    // 非法 Content-Length 不抛异常，返回 400
+    {
+        HttpContext ctx;
+        pulsenet::Buffer buf;
+        buf.WriteStringAndPush("POST /login HTTP/1.1\r\nContent-Length: abc\r\n\r\n");
+        ctx.RecvHttpRequest(&buf);
+        CHECK(ctx.RespStatus() == 400);
+    }
+    // 负数 Content-Length 返回 400
+    {
+        HttpContext ctx;
+        pulsenet::Buffer buf;
+        buf.WriteStringAndPush("POST /login HTTP/1.1\r\ncontent-length: -10\r\n\r\n");
+        ctx.RecvHttpRequest(&buf);
+        CHECK(ctx.RespStatus() == 400);
+    }
+    // 超大 Content-Length 返回 413
+    {
+        HttpContext ctx;
+        pulsenet::Buffer buf;
+        buf.WriteStringAndPush("POST /login HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n");
+        ctx.RecvHttpRequest(&buf);
+        CHECK(ctx.RespStatus() == 413);
+    }
+    // 空路径与目录穿越在请求行解析阶段即拦截返回 400
+    {
+        HttpContext ctx;
+        pulsenet::Buffer buf;
+        buf.WriteStringAndPush("GET ?a=1 HTTP/1.1\r\n\r\n");
+        ctx.RecvHttpRequest(&buf);
+        CHECK(ctx.RespStatus() == 400);
+    }
+    {
+        HttpContext ctx;
+        pulsenet::Buffer buf;
+        buf.WriteStringAndPush("GET /./../etc/passwd HTTP/1.1\r\n\r\n");
+        ctx.RecvHttpRequest(&buf);
+        CHECK(ctx.RespStatus() == 400);
+    }
+    // UTF-8 字节编码无符号扩展 BUG（"中" = 0xE4 0xB8 0xAD）
+    std::string encoded = Util::UrlEncode("\xE4\xB8\xAD", false);
+    CHECK(encoded == "%E4%B8%AD");
+    CHECK(Util::UrlDecode("%E4%B8%AD", false) == "\xE4\xB8\xAD");
+    std::cout << "[TestHttpSecurityHardening] PASSED" << std::endl;
+}
+
 int main() {
     pulsenet::SetLogLevel(pulsenet::LogLevel::kError);
     TestSocketReusePortOptIn();
     TestTimerWheelCancelAndReadd();
     TestTcpClientCrossThreadTeardown();
     TestAsyncLoggerConcurrentDisable();
+    TestAnyAndBufferSafety();
+    TestSingleThreadServerActiveTeardown();
+    TestHttpSecurityHardening();
     std::cout << "ALL CONCURRENCY AUDIT REGRESSION TESTS PASSED!" << std::endl;
     return 0;
 }

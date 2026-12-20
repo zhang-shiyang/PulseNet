@@ -292,7 +292,11 @@ void Connection::Shutdown() {
 
 void Connection::Release() {
     ConnectionPtr self = shared_from_this();
-    _loop->QueueInLoop([self]() { self->ReleaseInLoop(); });
+    // 若所属 EventLoop 仍在运行则排队到循环内释放（避免在 HandleEvent 栈中自毁）；
+    // 若 EventLoop 已经停止（如单线程 TcpServer 退出后析构），直接执行 ReleaseInLoop 完成回调与指标收尾
+    if (!_loop->QueueInLoopIfLooping([self]() { self->ReleaseInLoop(); })) {
+        self->ReleaseInLoop();
+    }
 }
 
 void Connection::EnableInactiveRelease(int sec) {
@@ -310,7 +314,8 @@ void Connection::Upgrade(const Any &context, const ConnectedCallback &conn,
                          const AnyEventCallback &event) {
     _loop->AssertInLoop();
     ConnectionPtr self = shared_from_this();
-    _loop->RunInLoop(
+    // 使用 QueueInLoop 推迟到当前回调栈退出后再替换回调，避免在 OnMessage 内原地销毁正在执行的 std::function
+    _loop->QueueInLoop(
         [self, context, conn, msg, closed, event]() {
             self->UpgradeInLoop(context, conn, msg, closed, event);
         });

@@ -50,8 +50,8 @@ TcpClient::~TcpClient() {
             {
                 std::unique_lock<std::mutex> lock(done_mtx);
                 done = true;
+                done_cv.notify_one();
             }
-            done_cv.notify_one();
         });
         if (scheduled) {
             std::unique_lock<std::mutex> lock(done_mtx);

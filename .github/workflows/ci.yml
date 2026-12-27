@@ -20,26 +20,64 @@ jobs:
       - name: Build PulseNet & Tests
         run: cmake --build build -j
 
-      - name: Run Graceful Shutdown & FD Leak Tests
-        run: ./build/test_graceful_shutdown
+      - name: Run All 8 Test Suites
+        run: |
+          ./build/test_graceful_shutdown
+          ./build/test_timer_and_client
+          ./build/test_stage4_perf
+          ./build/test_muduo_features
+          ./build/test_metrics_and_drain
+          ./build/test_multi_acceptor
+          ./build/test_async_logger
+          ./build/test_concurrency_audit
 
-      - name: Run Millisecond TimerQueue & TcpClient Retry Tests
-        run: ./build/test_timer_and_client
+  asan-ubsan:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Run Buffer Int32, LogLevel & Ping-Pong Benchmark Tests
-        run: ./build/test_stage4_perf
+      - name: Configure CMake (ASan + UBSan)
+        run: cmake -S . -B build_asan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
 
-      - name: Run readv, EMFILE & Backpressure Tests
-        run: ./build/test_muduo_features
+      - name: Build Test Targets (ASan + UBSan)
+        run: cmake --build build_asan --target test_graceful_shutdown test_timer_and_client test_stage4_perf test_muduo_features test_metrics_and_drain test_multi_acceptor test_async_logger test_concurrency_audit -j
 
-      - name: Run Lock-free Metrics & Graceful Drain Tests
-        run: ./build/test_metrics_and_drain
+      - name: Run All 8 Suites under ASan + LSan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ./build_asan/test_graceful_shutdown
+          ./build_asan/test_timer_and_client
+          ./build_asan/test_stage4_perf
+          ./build_asan/test_muduo_features
+          ./build_asan/test_metrics_and_drain
+          ./build_asan/test_multi_acceptor
+          ./build_asan/test_async_logger
+          ./build_asan/test_concurrency_audit
 
-      - name: Run SO_REUSEPORT Multi-Acceptor & CPU Affinity Tests
-        run: ./build/test_multi_acceptor
+  tsan:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Run Double-Buffered AsyncLogger Tests
-        run: ./build/test_async_logger
+      - name: Configure CMake (TSan, GCC 13)
+        run: cmake -S . -B build_tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g"
 
-      - name: Run Concurrency Audit Regression Tests
-        run: ./build/test_concurrency_audit
+      - name: Build Test Targets (TSan)
+        run: cmake --build build_tsan --target test_graceful_shutdown test_timer_and_client test_stage4_perf test_muduo_features test_metrics_and_drain test_multi_acceptor test_async_logger test_concurrency_audit -j
+
+      - name: Run All 8 Suites under ThreadSanitizer
+        env:
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          setarch $(uname -m) -R ./build_tsan/test_graceful_shutdown
+          setarch $(uname -m) -R ./build_tsan/test_timer_and_client
+          setarch $(uname -m) -R ./build_tsan/test_stage4_perf
+          setarch $(uname -m) -R ./build_tsan/test_muduo_features
+          setarch $(uname -m) -R ./build_tsan/test_metrics_and_drain
+          setarch $(uname -m) -R ./build_tsan/test_multi_acceptor
+          setarch $(uname -m) -R ./build_tsan/test_async_logger
+          setarch $(uname -m) -R ./build_tsan/test_concurrency_audit

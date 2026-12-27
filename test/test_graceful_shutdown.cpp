@@ -44,8 +44,8 @@ void TestLoopThreadLifecycleAndFdLeak() {
             {
                 std::unique_lock<std::mutex> lock(mtx);
                 ran = true;
+                cv.notify_one();
             }
-            cv.notify_one();
         });
         {
             std::unique_lock<std::mutex> lock(mtx);

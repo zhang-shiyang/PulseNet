@@ -42,8 +42,8 @@ TcpServer::~TcpServer() {
                 {
                     std::unique_lock<std::mutex> lock(done_mtx);
                     --remaining;
+                    done_cv.notify_one();
                 }
-                done_cv.notify_one();
             });
             if (!scheduled) {
                 raw->Stop();
@@ -86,8 +86,8 @@ TcpServer::~TcpServer() {
                 {
                     std::unique_lock<std::mutex> lock(done_mtx);
                     --remaining;
+                    done_cv.notify_one();
                 }
-                done_cv.notify_one();
             });
             if (!scheduled) {
                 conn->SetSrvClosedCallback(nullptr);
@@ -191,8 +191,8 @@ void TcpServer::StopAllAcceptors() {
                 {
                     std::unique_lock<std::mutex> lock(done_mtx);
                     --remaining;
+                    done_cv.notify_one();
                 }
-                done_cv.notify_one();
             });
             if (!scheduled) {
                 acc->Stop();
@@ -302,7 +302,7 @@ void TcpServer::Start() {
 void TcpServer::Stop() { _baseloop.Stop(); }
 
 void TcpServer::GracefulShutdown(uint64_t drain_timeout_ms) {
-    _baseloop.RunInLoop(std::bind(&TcpServer::GracefulShutdownInLoop, this, drain_timeout_ms));
+    _baseloop.QueueInLoop(std::bind(&TcpServer::GracefulShutdownInLoop, this, drain_timeout_ms));
 }
 
 }  // namespace pulsenet

@@ -37,6 +37,7 @@ EventLoop::~EventLoop() {
         _event_channel->Remove();
         _event_channel.reset();
     }
+    std::unique_lock<std::mutex> lock(_mutex);
     if (_event_fd >= 0) {
         close(_event_fd);
         _event_fd = -1;
@@ -76,10 +77,11 @@ void EventLoop::ReadEventFd() {
 }
 
 void EventLoop::WakeUpEventFd() {
+    if (_event_fd < 0) return;
     uint64_t val = 1;
     ssize_t ret = write(_event_fd, &val, sizeof(val));
     if (ret < 0) {
-        if (errno == EINTR || errno == EAGAIN) {
+        if (errno == EINTR || errno == EAGAIN || errno == EBADF) {
             return;
         }
         PULSENET_ERR_LOG("WRITE EVENTFD FAILED!");
@@ -120,6 +122,7 @@ void EventLoop::Start() {
 }
 
 void EventLoop::Stop() {
+    std::unique_lock<std::mutex> lock(_mutex);
     _quit.store(true, std::memory_order_release);
     if (!IsInLoop()) {
         WakeUpEventFd();
@@ -141,21 +144,17 @@ void EventLoop::RunInLoop(const Functor &cb) {
 }
 
 void EventLoop::QueueInLoop(const Functor &cb) {
-    {
-        std::unique_lock<std::mutex> lock(_mutex);
-        _tasks.push_back(cb);
-    }
+    std::unique_lock<std::mutex> lock(_mutex);
+    _tasks.push_back(cb);
     WakeUpEventFd();
 }
 
 bool EventLoop::QueueInLoopIfLooping(const Functor &cb) {
-    {
-        std::unique_lock<std::mutex> lock(_mutex);
-        if (!_looping.load(std::memory_order_acquire)) {
-            return false;
-        }
-        _tasks.push_back(cb);
+    std::unique_lock<std::mutex> lock(_mutex);
+    if (!_looping.load(std::memory_order_acquire)) {
+        return false;
     }
+    _tasks.push_back(cb);
     WakeUpEventFd();
     return true;
 }

@@ -21,6 +21,7 @@ Connection::Connection(EventLoop *loop, uint64_t conn_id, int sockfd)
       _socket(_sockfd),
       _channel(loop, _sockfd),
       _high_water_mark(kDefaultHighWaterMark),
+      _max_send_buffer_size(0),
       _metrics(nullptr),
       _counted_open(false) {
     _channel.SetCloseCallback(std::bind(&Connection::HandleClose, this));
@@ -64,6 +65,8 @@ void Connection::SetHighWaterMarkCallback(const HighWaterMarkCallback &cb, size_
     _high_water_mark_callback = cb;
     _high_water_mark = high_water_mark;
 }
+
+void Connection::SetMaxSendBufferSize(size_t max_bytes) { _max_send_buffer_size = max_bytes; }
 
 void Connection::SetSrvClosedCallback(const ClosedCallback &cb) { _server_closed_callback = cb; }
 
@@ -201,6 +204,13 @@ void Connection::SendInLoop(const char *data, size_t len) {
     }
 
     size_t old_len = static_cast<size_t>(_out_buffer.ReadableSize());
+    if (_max_send_buffer_size > 0 && old_len + remaining > _max_send_buffer_size) {
+        PULSENET_ERR_LOG("CONNECTION %lu SEND BUFFER EXCEEDED HARD CAP (%zu > %zu), RELEASING!",
+                         static_cast<unsigned long>(_conn_id), old_len + remaining,
+                         _max_send_buffer_size);
+        Release();
+        return;
+    }
     if (old_len < _high_water_mark && old_len + remaining >= _high_water_mark) {
         if (_metrics) _metrics->IncHighWaterMarkTriggers();
         if (_high_water_mark_callback) {
@@ -218,7 +228,8 @@ void Connection::SendInLoop(const char *data, size_t len) {
 }
 
 void Connection::ShutdownInLoop() {
-    if (_status.load(std::memory_order_acquire) == DISCONNECTED) return;
+    ConnStatus cur = _status.load(std::memory_order_acquire);
+    if (cur == DISCONNECTED || cur == DISCONNECTING) return;
     _status.store(DISCONNECTING, std::memory_order_release);
     if (_in_buffer.ReadableSize() > 0) {
         if (_message_callback) _message_callback(shared_from_this(), &_in_buffer);

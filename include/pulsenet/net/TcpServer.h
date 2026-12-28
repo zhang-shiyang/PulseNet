@@ -35,6 +35,7 @@ private:
 
     std::atomic<uint64_t> _next_id;
     int _port;
+    std::string _bind_ip;
     int _timeout;
     bool _enable_inactive_release;
     bool _multi_acceptor;
@@ -58,6 +59,7 @@ private:
     WriteCompleteCallback _write_complete_callback;
     HighWaterMarkCallback _high_water_mark_callback;
     size_t _high_water_mark;
+    size_t _max_send_buffer_size;
 
 private:
     void RunAfterInLoop(const Functor &task, int delay);
@@ -68,7 +70,7 @@ private:
     void GracefulShutdownInLoop(uint64_t drain_timeout_ms);
 
 public:
-    explicit TcpServer(int port);
+    explicit TcpServer(int port, const std::string &bind_ip = "0.0.0.0");
     ~TcpServer();
 
     TcpServer(const TcpServer &) = delete;
@@ -80,6 +82,9 @@ public:
     std::string ExportPrometheusMetrics(const std::string &prefix = "pulsenet") const;
 
     void SetThreadCount(int count);
+    void SetBindIp(const std::string &ip);
+    // 设置单连接发送缓冲区硬上限（0 表示不限），超限时强制断开慢连接防 OOM
+    void SetMaxSendBufferSize(size_t max_bytes);
     // 开启 Seastar 风格多核无中心分片：每个工作线程各自挂载 SO_REUSEPORT Acceptor，
     // 由内核直接哈希分发新连接，消除主线程单点建连瓶颈（须在 Start() 前调用）
     void EnableMultiAcceptor(bool enable = true);

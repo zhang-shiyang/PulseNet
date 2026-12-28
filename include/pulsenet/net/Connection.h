@@ -47,6 +47,7 @@ private:
     Buffer _out_buffer;
     Any _context;
     size_t _high_water_mark;
+    size_t _max_send_buffer_size;
     Metrics *_metrics;
     bool _counted_open;
 
@@ -96,6 +97,8 @@ public:
     void SetWriteCompleteCallback(const WriteCompleteCallback &cb);
     void SetHighWaterMarkCallback(const HighWaterMarkCallback &cb,
                                   size_t high_water_mark = kDefaultHighWaterMark);
+    // 设置发送缓冲区硬上限（0 表示不限）；超过上限立即强制断开慢死连接以防止 OOM
+    void SetMaxSendBufferSize(size_t max_bytes);
     void SetSrvClosedCallback(const ClosedCallback &cb);
 
     void Established();

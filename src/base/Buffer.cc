@@ -36,10 +36,13 @@ void Buffer::MoveReadOffset(uint64_t len) {
         len = ReadableSize();
     }
     _reader_idx += len;
-    // 读空时立即重置偏移量，减少后续写入时的数据搬移
+    // 读空时立即重置偏移量，减少后续写入时的数据搬移；若曾因突发大包扩容超过 64KB，自动缩容防内存驻留
     if (_reader_idx == _writer_idx) {
         _reader_idx = 0;
         _writer_idx = 0;
+        if (_buffer.size() > 65536) {
+            std::vector<char>(kBufferDefaultSize).swap(_buffer);
+        }
     }
 }
 
@@ -203,6 +206,9 @@ ssize_t Buffer::ReadFd(int fd, int *saved_errno) {
 void Buffer::Clear() {
     _reader_idx = 0;
     _writer_idx = 0;
+    if (_buffer.size() > 65536) {
+        std::vector<char>(kBufferDefaultSize).swap(_buffer);
+    }
 }
 
 }  // namespace pulsenet

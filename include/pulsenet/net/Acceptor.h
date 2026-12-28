@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <string>
 
 #include "pulsenet/net/Channel.h"
 #include "pulsenet/net/Socket.h"
@@ -24,10 +25,10 @@ private:
 
 private:
     void HandleRead();
-    static int CreateListenSocket(int port, bool reuse_port);
+    static int CreateListenSocket(int port, bool reuse_port, const std::string &ip);
 
 public:
-    Acceptor(EventLoop *loop, int port, bool reuse_port = false);
+    Acceptor(EventLoop *loop, int port, bool reuse_port = false, const std::string &ip = "0.0.0.0");
     ~Acceptor();
 
     Acceptor(const Acceptor &) = delete;

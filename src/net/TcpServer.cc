@@ -6,16 +6,18 @@
 
 namespace pulsenet {
 
-TcpServer::TcpServer(int port)
+TcpServer::TcpServer(int port, const std::string &bind_ip)
     : _next_id(0),
       _port(port),
+      _bind_ip(bind_ip.empty() ? "0.0.0.0" : bind_ip),
       _timeout(0),
       _enable_inactive_release(false),
       _multi_acceptor(false),
       _draining(false),
       _drain_timer_id(0),
       _pool(&_baseloop),
-      _high_water_mark(Connection::kDefaultHighWaterMark) {}
+      _high_water_mark(Connection::kDefaultHighWaterMark),
+      _max_send_buffer_size(0) {}
 
 TcpServer::~TcpServer() {
     // 1. 先在所属工作线程中安全停止并销毁全部 worker acceptors，避免跨线程访问 Poller
@@ -130,6 +132,9 @@ void TcpServer::NewConnectionOnLoop(EventLoop *io_loop, int fd) {
     if (_high_water_mark_callback) {
         conn->SetHighWaterMarkCallback(_high_water_mark_callback, _high_water_mark);
     }
+    if (_max_send_buffer_size > 0) {
+        conn->SetMaxSendBufferSize(_max_send_buffer_size);
+    }
     conn->SetSrvClosedCallback(
         std::bind(&TcpServer::RemoveConnection, this, std::placeholders::_1));
     if (_enable_inactive_release) conn->EnableInactiveRelease(_timeout);
@@ -239,6 +244,12 @@ void TcpServer::GracefulShutdownInLoop(uint64_t drain_timeout_ms) {
 
 void TcpServer::SetThreadCount(int count) { _pool.SetThreadCount(count); }
 
+void TcpServer::SetBindIp(const std::string &ip) {
+    if (!ip.empty()) _bind_ip = ip;
+}
+
+void TcpServer::SetMaxSendBufferSize(size_t max_bytes) { _max_send_buffer_size = max_bytes; }
+
 void TcpServer::EnableMultiAcceptor(bool enable) { _multi_acceptor = enable; }
 
 void TcpServer::EnableCpuAffinity(bool enable) { _pool.EnableCpuAffinity(enable); }
@@ -280,7 +291,7 @@ void TcpServer::Start() {
         // Seastar 风格多核无中心模式：每个工作线程独立监听同一端口（SO_REUSEPORT）
         _worker_acceptors.reserve(worker_loops.size());
         for (EventLoop *loop : worker_loops) {
-            std::unique_ptr<Acceptor> acc(new Acceptor(loop, _port, true));
+            std::unique_ptr<Acceptor> acc(new Acceptor(loop, _port, true, _bind_ip));
             acc->SetMetrics(&_metrics);
             acc->SetAcceptCallback(
                 std::bind(&TcpServer::NewConnectionOnLoop, this, loop, std::placeholders::_1));
@@ -290,7 +301,7 @@ void TcpServer::Start() {
         }
     } else {
         // 经典主从 Reactor 模式：主线程单 Acceptor 接收并分发
-        _main_acceptor.reset(new Acceptor(&_baseloop, _port));
+        _main_acceptor.reset(new Acceptor(&_baseloop, _port, false, _bind_ip));
         _main_acceptor->SetMetrics(&_metrics);
         _main_acceptor->SetAcceptCallback(
             std::bind(&TcpServer::NewConnection, this, std::placeholders::_1));

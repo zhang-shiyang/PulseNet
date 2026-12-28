@@ -11,18 +11,18 @@
 
 namespace pulsenet {
 
-int Acceptor::CreateListenSocket(int port, bool reuse_port) {
+int Acceptor::CreateListenSocket(int port, bool reuse_port, const std::string &ip) {
     Socket sock;
-    bool ret = sock.CreateServer(static_cast<uint16_t>(port), "0.0.0.0", true, reuse_port);
+    bool ret = sock.CreateServer(static_cast<uint16_t>(port), ip, true, reuse_port);
     if (!ret) {
-        PULSENET_ERR_LOG("ACCEPTOR CREATE SERVER FAILED ON PORT %d", port);
+        PULSENET_ERR_LOG("ACCEPTOR CREATE SERVER FAILED ON %s:%d", ip.c_str(), port);
         abort();
     }
     return sock.ReleaseFd();
 }
 
-Acceptor::Acceptor(EventLoop *loop, int port, bool reuse_port)
-    : _socket(CreateListenSocket(port, reuse_port)),
+Acceptor::Acceptor(EventLoop *loop, int port, bool reuse_port, const std::string &ip)
+    : _socket(CreateListenSocket(port, reuse_port, ip)),
       _loop(loop),
       _channel(loop, _socket.Fd()),
       _idle_fd(open("/dev/null", O_RDONLY | O_CLOEXEC)),
